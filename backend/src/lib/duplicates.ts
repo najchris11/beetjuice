@@ -12,8 +12,7 @@ function similarity(a: string, b: string): number {
 }
 
 /** Enrich an Album with track-level summary info */
-export function enrichAlbum(album: Album, items: Item[]): AlbumSummary {
-  const albumItems = items.filter(i => i.album_id === album.id)
+export function enrichAlbum(album: Album, albumItems: Item[]): AlbumSummary {
   const formats = [...new Set(albumItems.map(i => i.format))]
   const formatCounts = new Map<string, number>()
   for (const item of albumItems) {
@@ -50,12 +49,12 @@ export function enrichAlbum(album: Album, items: Item[]): AlbumSummary {
   }
 }
 
-export function findDuplicates(albums: Album[], items: Item[]): DuplicateGroup[] {
+export function findDuplicates(albums: AlbumSummary[]): DuplicateGroup[] {
   const groups: DuplicateGroup[] = []
   const assigned = new Set<number>()
 
   // Pass 1: exact MusicBrainz album ID
-  const byMbId = new Map<string, Album[]>()
+  const byMbId = new Map<string, AlbumSummary[]>()
   for (const album of albums) {
     if (!album.mb_albumid) continue
     const existing = byMbId.get(album.mb_albumid)
@@ -67,13 +66,13 @@ export function findDuplicates(albums: Album[], items: Item[]): DuplicateGroup[]
     copies.forEach(a => assigned.add(a.id))
     groups.push({
       reason: 'mb_albumid',
-      copies: copies.map(a => enrichAlbum(a, items)),
+      copies,
     })
   }
 
   // Pass 2: normalized artist + album name (exact)
   const remaining = albums.filter(a => !assigned.has(a.id))
-  const byNorm = new Map<string, Album[]>()
+  const byNorm = new Map<string, AlbumSummary[]>()
   for (const album of remaining) {
     const key = normalize(`${album.albumartist} ${album.album}`)
     const existing = byNorm.get(key)
@@ -85,20 +84,23 @@ export function findDuplicates(albums: Album[], items: Item[]): DuplicateGroup[]
     copies.forEach(a => assigned.add(a.id))
     groups.push({
       reason: 'normalized_name',
-      copies: copies.map(a => enrichAlbum(a, items)),
+      copies,
     })
   }
 
   // Pass 3: fuzzy (Levenshtein similarity ≥ 0.85)
   const remaining2 = albums.filter(a => !assigned.has(a.id))
+  const keys = remaining2.map(a => normalize(`${a.albumartist} ${a.album}`))
   const used = new Set<number>()
   for (let i = 0; i < remaining2.length; i++) {
     if (used.has(remaining2[i].id)) continue
-    const copies: Album[] = [remaining2[i]]
-    const keyI = normalize(`${remaining2[i].albumartist} ${remaining2[i].album}`)
+    const copies: AlbumSummary[] = [remaining2[i]]
+    const keyI = keys[i]
     for (let j = i + 1; j < remaining2.length; j++) {
       if (used.has(remaining2[j].id)) continue
-      const keyJ = normalize(`${remaining2[j].albumartist} ${remaining2[j].album}`)
+      const keyJ = keys[j]
+      // The length difference alone already rules most pairs out
+      if (Math.abs(keyI.length - keyJ.length) > 0.15 * Math.max(keyI.length, keyJ.length) + 1e-9) continue
       if (similarity(keyI, keyJ) >= 0.85) {
         copies.push(remaining2[j])
         used.add(remaining2[j].id)
@@ -108,7 +110,7 @@ export function findDuplicates(albums: Album[], items: Item[]): DuplicateGroup[]
       used.add(remaining2[i].id)
       groups.push({
         reason: 'fuzzy',
-        copies: copies.map(a => enrichAlbum(a, items)),
+        copies,
       })
     }
   }

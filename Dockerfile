@@ -1,4 +1,4 @@
-FROM node:20-alpine AS build
+FROM node:24-alpine AS build
 
 WORKDIR /app
 
@@ -16,7 +16,7 @@ RUN npm run build -w backend
 
 # ---
 
-FROM node:20-alpine AS runtime
+FROM node:24-alpine AS runtime
 
 RUN apk add --no-cache su-exec
 
@@ -39,6 +39,8 @@ ENV MUSIC_PATH=/music
 # Root of the beets library inside the container. Set if beets returns relative paths
 # or uses a subdirectory of MUSIC_PATH (e.g. /music/clean). Defaults to MUSIC_PATH if unset.
 ENV BEETS_LIBRARY_PATH=
+# The beets database, read directly (mount its folder read-only)
+ENV BEETS_DB_PATH=/beets/library.db
 
 EXPOSE 3001
 

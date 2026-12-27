@@ -5,8 +5,6 @@ export interface Album {
   year: number
   genre: string
   mb_albumid: string
-  artpath: string
-  path: string
   label?: string
   albumtype?: string
   media?: string
@@ -57,4 +55,83 @@ export interface Stats {
   totalSize?: number
   totalDuration?: number
   formatCounts?: Record<string, number>
+}
+
+export interface DeletedRow {
+  batch: string
+  at: string
+  reason?: string | null
+  item_id?: number
+  artist?: string
+  title?: string
+  album?: string
+  quarantined_to?: string | null
+}
+
+export interface DeletedList {
+  total: number
+  matching: number
+  rows: DeletedRow[]
+}
+
+export interface ClaudeCopy {
+  /** Position in the saved group; stays the same when other copies are deleted. */
+  index: number
+  keep: boolean
+  albumId: number
+  itemIds: number[]
+  title: string
+  artist: string
+  album: string
+  formats: string[]
+  bitrate: number
+  samplerate: number
+  bitdepth: number
+  duration: number
+  /** Navidrome stars and playlists as they were when the pass ran. */
+  rating: number
+  playlists: string[]
+}
+
+export interface ClaudeGroup {
+  id: string
+  kind: 'song' | 'album'
+  confidence: 'sure' | 'likely'
+  reason: string
+  copies: ClaudeCopy[]
+}
+
+export interface ClaudePass {
+  at: string | null
+  groups: ClaudeGroup[]
+}
+
+/** A track as the server describes it when asking which copy keeps its ratings and playlist spots. */
+export interface CarryBrief {
+  id: number
+  title: string
+  artist: string
+  album: string
+  format: string
+  length: number
+  explicit: string | null
+  /** beets path, so two otherwise identical copies can be told apart */
+  path: string
+}
+
+/** HTTP 409 from a delete: some tracks need the user's answer before they go. */
+export interface Carryover {
+  code: 'carryover'
+  error: string
+  needsKeeper: { item: CarryBrief; candidates: CarryBrief[] }[]
+  unmatched: CarryBrief[]
+}
+
+/**
+ * Sent back with the delete. A null keeper deletes the track without carrying anything over;
+ * allowUnmatched lists the tracks with no other copy the user saw and agreed to lose.
+ */
+export interface CarryAnswer {
+  keepers: Record<number, number | null>
+  allowUnmatched: number[]
 }

@@ -5,6 +5,7 @@ import Library from './pages/Library.tsx'
 import AlbumDetail from './pages/AlbumDetail.tsx'
 import Duplicates from './pages/Duplicates.tsx'
 import Stats from './pages/Stats.tsx'
+import Deleted from './pages/Deleted.tsx'
 import Settings from './pages/Settings.tsx'
 import Playlists from './pages/Playlists.tsx'
 
@@ -20,6 +21,7 @@ export default function App() {
             <Route path="/duplicates" element={<Duplicates />} />
             <Route path="/stats" element={<Stats />} />
             <Route path="/playlists" element={<Playlists />} />
+            <Route path="/deleted" element={<Deleted />} />
             <Route path="/settings" element={<Settings />} />
           </Routes>
         </main>

@@ -5,8 +5,6 @@ export interface Album {
   year: number
   genre: string
   mb_albumid: string
-  artpath: string
-  path: string
   label?: string
   albumtype?: string
   media?: string
@@ -19,7 +17,7 @@ export interface Item {
   artist: string
   albumartist: string
   album: string
-  album_id: number
+  album_id: number | null
   track: number
   disc: number
   year: number
@@ -33,6 +31,11 @@ export interface Item {
   path: string
   mb_trackid: string
   mb_albumid: string
+  isrc?: string
+  label?: string
+  albumtype?: string
+  media?: string
+  channels?: number
 }
 
 export interface AlbumSummary extends Album {
@@ -57,4 +60,38 @@ export interface Stats {
   totalSize?: number              // bytes across all albums
   totalDuration?: number          // seconds across all albums
   formatCounts?: Record<string, number>  // format → track count
+}
+
+export interface ClaudeCopy {
+  /** Position in the saved group; stays the same when other copies are deleted. */
+  index: number
+  keep: boolean
+  albumId: number
+  itemIds: number[]
+  title: string
+  artist: string
+  album: string
+  formats: string[]
+  bitrate: number
+  samplerate: number
+  bitdepth: number
+  duration: number
+  /** Navidrome stars and playlists as they were when the pass ran. */
+  rating: number
+  playlists: string[]
+  /** Every track was matched by its saved path or MusicBrainz id, not only by title and length. */
+  stable: boolean
+}
+
+export interface ClaudeGroup {
+  id: string
+  kind: 'song' | 'album'
+  confidence: 'sure' | 'likely'
+  reason: string
+  copies: ClaudeCopy[]
+}
+
+export interface ClaudePass {
+  at: string | null
+  groups: ClaudeGroup[]
 }

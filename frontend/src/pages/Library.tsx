@@ -1,8 +1,9 @@
 import { useState, useMemo, useCallback } from 'react'
-import { useAlbums, useBulkDeleteAlbums } from '../hooks/useBeets.ts'
-import type { AlbumSummary } from '../types/beets.ts'
+import { useAlbums, useDeleteAlbums } from '../hooks/useBeets.ts'
+import type { AlbumSummary, CarryAnswer } from '../types/beets.ts'
 import AlbumCard from '../components/AlbumCard.tsx'
 import ConfirmDialog from '../components/ConfirmDialog.tsx'
+import CarryoverDialog, { carryoverOf, withAnswer, type Ask } from '../components/CarryoverDialog.tsx'
 import { addToast } from '../hooks/useToast.ts'
 import { formatBytes } from '../utils/format.ts'
 
@@ -19,7 +20,8 @@ const sortLabels: Record<SortKey, string> = {
 
 export default function Library() {
   const { data: albums, isLoading, error } = useAlbums()
-  const bulkDelete = useBulkDeleteAlbums()
+  const bulkDelete = useDeleteAlbums()
+  const [ask, setAsk] = useState<Ask | null>(null)
 
   const [search, setSearch] = useState('')
   const [sortBy, setSortBy] = useState<SortKey>('artist')
@@ -107,16 +109,19 @@ export default function Library() {
 
   const totalSelectedSize = selectedAlbums.reduce((s, a) => s + a.totalSize, 0)
 
-  const handleBulkDelete = () => {
-    const ids = [...selected]
-    bulkDelete.mutate(ids, {
+  // One batch, so a selected album is never the copy that keeps the ratings
+  const handleBulkDelete = (ids = [...selected], carry?: CarryAnswer) => {
+    bulkDelete.mutate({ ids, carry }, {
       onSuccess: () => {
         addToast('success', `Deleted ${ids.length} album${ids.length !== 1 ? 's' : ''}`, '')
         exitSelectMode()
         setConfirmBulk(false)
+        setAsk(null)
       },
       onError: err => {
-        addToast('error', 'Bulk delete failed', String(err))
+        const conflict = carryoverOf(err)
+        if (conflict) setAsk({ conflict, again: a => handleBulkDelete(ids, withAnswer(carry, a)) })
+        else { addToast('error', 'Bulk delete failed', String(err)); setAsk(null) }
         setConfirmBulk(false)
       },
     })
@@ -327,12 +332,13 @@ export default function Library() {
       {confirmBulk && (
         <ConfirmDialog
           title={`Delete ${selected.size} album${selected.size !== 1 ? 's' : ''}?`}
-          description={`Permanently delete ${selected.size} album${selected.size !== 1 ? 's' : ''} and all their files?${totalSelectedSize > 0 ? ` (~${formatBytes(totalSelectedSize)} on disk)` : ''}\n\n${selectedAlbums.slice(0, 5).map(a => `• ${a.albumartist} — ${a.album}`).join('\n')}${selectedAlbums.length > 5 ? `\n• …and ${selectedAlbums.length - 5} more` : ''}\n\nThis cannot be undone.`}
-          onConfirm={handleBulkDelete}
+          description={`Delete ${selected.size} album${selected.size !== 1 ? 's' : ''}?${totalSelectedSize > 0 ? ` (~${formatBytes(totalSelectedSize)} on disk)` : ''}\n\n${selectedAlbums.slice(0, 5).map(a => `• ${a.albumartist} — ${a.album}`).join('\n')}${selectedAlbums.length > 5 ? `\n• …and ${selectedAlbums.length - 5} more` : ''}\n\nFiles move to quarantine and are added to the Deleted list.`}
+          onConfirm={() => handleBulkDelete()}
           onCancel={() => setConfirmBulk(false)}
           loading={bulkDelete.isPending}
         />
       )}
+      {ask && <CarryoverDialog ask={ask} onCancel={() => setAsk(null)} loading={bulkDelete.isPending} />}
     </div>
   )
 }

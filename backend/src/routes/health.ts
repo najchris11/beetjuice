@@ -1,9 +1,9 @@
 import { Router } from 'express'
 import fs from 'node:fs/promises'
+import { getLibrary } from '../services/library.js'
+import { checkLog, deletionLog, quarantinePath } from '../lib/quarantine.js'
+import { checkCarry, unfinishedJournals } from '../lib/carryover.js'
 import { musicPath, libraryPath, resolvePath } from '../lib/files.js'
-
-interface BeetsItem { path?: string }
-interface BeetsItemList { items: BeetsItem[] }
 
 interface CheckResult {
   ok: boolean
@@ -101,7 +101,7 @@ router.get('/', async (_req, res) => {
         checks.musicWritable = {
           ok: true,
           label: 'Music path (write)',
-          detail: `${mp} is writable — file deletion is enabled`,
+          detail: `${mp} is writable`,
         }
       } catch {
         checks.musicWritable = {
@@ -131,8 +131,7 @@ router.get('/', async (_req, res) => {
   // 5. Beets path alignment — resolve a sample item path and confirm the file exists on disk
   if (checks.beetsApi?.ok && mp && checks.musicPath?.ok) {
     try {
-      const data: BeetsItemList = await fetch(`${beetsUrl}/item/`).then(r => r.json())
-      const sample = data.items?.find(i => i.path)
+      const sample = (await getLibrary()).items.find(i => i.path)
       if (!sample?.path) {
         checks.beetsPathsConfig = {
           ok: false,
@@ -190,8 +189,57 @@ router.get('/', async (_req, res) => {
           }
         }
       }
-    } catch {
-      // non-fatal, skip
+    } catch (err) {
+      checks.beetsDatabase = {
+        ok: false,
+        label: 'Beets database',
+        detail: String(err),
+        fix: ['Mount the folder that holds library.db (read-only is enough) and set BEETS_DB_PATH to the file'],
+      }
+    }
+  }
+
+  // 6. Deleted files need a quarantine folder and a log beetjuice can write
+  try {
+    await checkLog()
+    checks.quarantine = { ok: true, label: 'Quarantine', detail: `Deleted files go to ${quarantinePath()}, logged in ${deletionLog()}` }
+  } catch (err) {
+    checks.quarantine = {
+      ok: false,
+      label: 'Quarantine',
+      detail: String(err),
+      fix: [`Confirm PUID/PGID (${puid}/${pgid}) can write to QUARANTINE_PATH and DELETION_LOG`],
+    }
+  }
+
+  // 7. Ratings and playlists move to the copy that stays: needs Navidrome's database and the playlist specs
+  try {
+    const detail = await checkCarry()
+    const open = await unfinishedJournals(quarantinePath())
+    checks.carryover = open.length > 0
+      ? {
+          ok: false,
+          label: 'Ratings carry-over',
+          detail: `Unfinished carry-over: ${open.join(', ')}. Every delete is refused until it is checked.`,
+          fix: ['Compare Navidrome with the journal ("changes": what was there before and what was written), fix by hand if needed, then set its "state" to "done"'],
+        }
+      : detail === 'off'
+      ? {
+          ok: false,
+          label: 'Ratings carry-over',
+          detail: 'NAVIDROME_DB_PATH is not set: deleting a copy loses its ratings, plays and playlist spots',
+          fix: ['Mount Navidrome\'s data folder read-write at /navidrome and set NAVIDROME_DB_PATH=/navidrome/navidrome.db'],
+        }
+      : { ok: true, label: 'Ratings carry-over', detail: `Writes ${detail}` }
+  } catch (err) {
+    checks.carryover = {
+      ok: false,
+      label: 'Ratings carry-over',
+      detail: `${String(err)}. Every delete is refused until this is fixed.`,
+      fix: [
+        'beetjuice runs as 99:100: navidrome.db, navidrome.db-wal and navidrome.db-shm need group 100 with group write (chgrp 100 + chmod g+w), mounted read-write',
+        'The playlist specs folder and its files need the same, mounted read-write',
+      ],
     }
   }
 

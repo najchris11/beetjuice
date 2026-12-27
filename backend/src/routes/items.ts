@@ -1,22 +1,18 @@
 import { Router } from 'express'
-import { beetsGet, beetsDelete } from '../services/beets.js'
-import { deleteFile, musicPath, resolvePath } from '../lib/files.js'
+import { getLibrary } from '../services/library.js'
+import { deleteFailure, quarantineItems, StaleError } from '../lib/quarantine.js'
+import { carryOptions } from '../lib/carryover.js'
 import { logger } from '../lib/logger.js'
-import { cache } from '../lib/cache.js'
-import type { Item } from '../types/beets.js'
 
 const router = Router()
 
 router.get('/', async (req, res) => {
   try {
-    const q = req.query.q as string | undefined
-    if (q) {
-      const data = await beetsGet<{ results: Item[] }>(`/item/query/${encodeURIComponent(q)}`)
-      res.json(data.results)
-    } else {
-      const data = await beetsGet<{ items: Item[] }>('/item/')
-      res.json(data.items)
-    }
+    const q = String(req.query.q ?? '').trim().toLowerCase()
+    const { items } = await getLibrary()
+    res.json(q
+      ? items.filter(i => [i.title, i.artist, i.albumartist, i.album].some(v => v?.toLowerCase().includes(q)))
+      : items)
   } catch (err) {
     res.status(502).json({ error: String(err) })
   }
@@ -24,48 +20,42 @@ router.get('/', async (req, res) => {
 
 router.get('/:id', async (req, res) => {
   try {
-    const data = await beetsGet<Item>(`/item/${req.params.id}`)
-    res.json(data)
+    const item = await findItem(Number(req.params.id))
+    if (!item) {
+      res.status(404).json({ error: 'Track not found' })
+      return
+    }
+    res.json(item)
   } catch (err) {
     res.status(502).json({ error: String(err) })
   }
 })
 
 router.delete('/:id', async (req, res) => {
-  const itemId = req.params.id
+  const itemId = Number(req.params.id)
   try {
-    // 1. Get the item to retrieve its file path
-    const item = await beetsGet<Item>(`/item/${itemId}`)
-
-    let fileDeleted = false
-    const mp = musicPath()
-    if (mp && item.path) {
-      const resolvedPath = resolvePath(item.path)
-      // Safety: refuse to delete anything outside MUSIC_PATH
-      if (!resolvedPath.startsWith(mp)) {
-        logger.warn(`item ${itemId}: resolved path "${resolvedPath}" is outside MUSIC_PATH "${mp}" — skipping file deletion`)
-      } else {
-        fileDeleted = await deleteFile(resolvedPath)
-        if (!fileDeleted) {
-          logger.warn(`item ${itemId}: file not found at ${resolvedPath} — removing from DB only`)
-        }
-      }
-    } else if (!mp) {
-      logger.warn(`item ${itemId}: MUSIC_PATH not set — skipping file deletion, DB record only`)
-    } else {
-      logger.warn(`item ${itemId}: beets returned no path — skipping file deletion, DB record only`)
-    }
-
-    // 3. Remove from beets DB (no ?delete — we handled the file above)
-    await beetsDelete(`/item/${itemId}`, false)
-
-    cache.invalidate('albums', 'duplicates')
-    logger.info(`deleted item ${itemId} "${item.title}" by ${item.artist} (file=${fileDeleted})`)
-    res.json({ ok: true, fileDeleted })
+    let label = ''
+    const { quarantined } = await quarantineItems(async () => {
+      const item = await findItem(itemId)
+      if (!item) throw new StaleError(404, 'Track not found')
+      label = `"${item.title}" by ${item.artist}`
+      return { items: [item], removal: { mode: 'track', ...carryOptions(req.body) } }
+    })
+    logger.info(`deleted item ${itemId} ${label}`)
+    res.json({ ok: true, quarantined })
   } catch (err) {
+    const known = deleteFailure(err)
+    if (known) {
+      res.status(known.status).json(known.body)
+      return
+    }
     logger.error(`delete item ${itemId} failed: ${String(err)}`)
     res.status(502).json({ error: String(err) })
   }
 })
+
+async function findItem(id: number) {
+  return (await getLibrary()).items.find(i => i.id === id)
+}
 
 export default router

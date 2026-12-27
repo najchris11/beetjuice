@@ -1,17 +1,25 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import type { Album, AlbumSummary, Item, DuplicateGroup, Stats } from '../types/beets.ts'
+import type { Album, AlbumSummary, CarryAnswer, ClaudePass, DeletedList, Item, DuplicateGroup, Stats } from '../types/beets.ts'
 import type { MatchResult, ExportRequest, ExportResult } from '../types/playlists.ts'
+
+/** Keeps the status and JSON body, so a 409 carry-over question can be answered. */
+export class ApiError extends Error {
+  constructor(message: string, public status: number, public body: unknown) {
+    super(message)
+  }
+}
 
 async function apiFetch<T>(path: string, options?: RequestInit): Promise<T> {
   const res = await fetch(path, options)
   if (!res.ok) {
-    const body = await res.text().catch(() => '')
+    const text = await res.text().catch(() => '')
     let message = `${options?.method ?? 'GET'} ${path} → ${res.status}`
+    let body: unknown
     try {
-      const parsed = JSON.parse(body)
-      if (parsed.error) message = parsed.error
+      body = JSON.parse(text)
+      if ((body as { error?: string }).error) message = (body as { error: string }).error
     } catch { /* use default message */ }
-    throw new Error(message)
+    throw new ApiError(message, res.status, body)
   }
   if (res.status === 204) return undefined as T
   return res.json() as Promise<T>
@@ -52,83 +60,56 @@ export function useStats() {
   })
 }
 
-export function useDeleteAlbum() {
+export function useDeleted(q: string) {
+  return useQuery<DeletedList>({
+    queryKey: ['deleted', q],
+    queryFn: () => apiFetch(`/api/deleted?q=${encodeURIComponent(q)}`),
+    placeholderData: prev => prev,
+  })
+}
+
+export function useClaudePass() {
+  return useQuery<ClaudePass>({
+    queryKey: ['claude-pass'],
+    queryFn: () => apiFetch('/api/claude-pass'),
+  })
+}
+
+export function useDeleteClaudeCopies() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: (id: number) => apiFetch<{ ok: boolean; filesDeleted: boolean }>(`/api/albums/${id}`, { method: 'DELETE' }),
-    onMutate: async (deletedId) => {
-      // Cancel pending queries
-      await qc.cancelQueries({ queryKey: ['albums'] })
-      await qc.cancelQueries({ queryKey: ['duplicates'] })
-
-      // Snapshot current state for rollback
-      const prevAlbums = qc.getQueryData<AlbumSummary[]>(['albums'])
-      const prevDuplicates = qc.getQueryData<DuplicateGroup[]>(['duplicates'])
-
-      // Optimistic update: remove the album from the cache
-      if (prevAlbums) {
-        qc.setQueryData<AlbumSummary[]>(['albums'], prevAlbums.filter(a => a.id !== deletedId))
-      }
-
-      // Optimistic update: remove album from duplicate groups
-      if (prevDuplicates) {
-        qc.setQueryData<DuplicateGroup[]>(['duplicates'],
-          prevDuplicates
-            .map(g => ({
-              ...g,
-              copies: g.copies.filter(c => c.id !== deletedId),
-            }))
-            .filter(g => g.copies.length >= 2)
-        )
-      }
-
-      return { prevAlbums, prevDuplicates }
-    },
-    onError: (_err, _id, context) => {
-      // Roll back on failure
-      if (context?.prevAlbums) {
-        qc.setQueryData(['albums'], context.prevAlbums)
-      }
-      if (context?.prevDuplicates) {
-        qc.setQueryData(['duplicates'], context.prevDuplicates)
-      }
-    },
+    mutationFn: ({ id, copies, carry }: { id: string; copies: number[]; carry?: CarryAnswer }) =>
+      apiFetch<{ ok: boolean; removed: number; quarantined: number }>(`/api/claude-pass/${encodeURIComponent(id)}/delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ copies, ...carry }),
+      }),
     onSettled: () => {
-      // Always refetch to get the true state
-      qc.invalidateQueries({ queryKey: ['albums'] })
-      qc.invalidateQueries({ queryKey: ['duplicates'] })
-      qc.invalidateQueries({ queryKey: ['stats'] })
+      for (const key of ['claude-pass', 'albums', 'duplicates', 'stats', 'deleted']) qc.invalidateQueries({ queryKey: [key] })
     },
   })
 }
 
-export function useBulkDeleteAlbums() {
+/**
+ * Deletes albums as one batch. `group`: the other albums the Duplicates page shows with them, so the
+ * server knows these have other copies even when no track matches one.
+ */
+export function useDeleteAlbums() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: async (ids: number[]) => {
-      const BATCH = 10
-      const results: { ok: boolean; filesDeleted: boolean }[] = []
-      let failed = 0
-      for (let i = 0; i < ids.length; i += BATCH) {
-        const settled = await Promise.allSettled(
-          ids.slice(i, i + BATCH).map(id =>
-            apiFetch<{ ok: boolean; filesDeleted: boolean }>(`/api/albums/${id}`, { method: 'DELETE' })
-          )
-        )
-        for (const r of settled) {
-          if (r.status === 'fulfilled') results.push(r.value)
-          else failed++
-        }
-      }
-      if (failed > 0) throw new Error(`${failed} of ${ids.length} deletions failed`)
-      return results
-    },
-    onMutate: async (deletedIds) => {
+    mutationFn: ({ ids, group, carry }: { ids: number[]; group?: number[]; carry?: CarryAnswer }) =>
+      apiFetch<{ ok: boolean; quarantined: number }>('/api/albums/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids, group, ...carry }),
+      }),
+    onMutate: async ({ ids }) => {
       await qc.cancelQueries({ queryKey: ['albums'] })
       await qc.cancelQueries({ queryKey: ['duplicates'] })
+      // Snapshot for rollback, then drop the albums from the caches
       const prevAlbums = qc.getQueryData<AlbumSummary[]>(['albums'])
       const prevDuplicates = qc.getQueryData<DuplicateGroup[]>(['duplicates'])
-      const idSet = new Set(deletedIds)
+      const idSet = new Set(ids)
       if (prevAlbums) {
         qc.setQueryData<AlbumSummary[]>(['albums'], prevAlbums.filter(a => !idSet.has(a.id)))
       }
@@ -141,7 +122,8 @@ export function useBulkDeleteAlbums() {
       }
       return { prevAlbums, prevDuplicates }
     },
-    onError: (_err, _ids, context) => {
+    onError: (_err, _vars, context) => {
+      // Roll back on failure, including a carry-over question (409)
       if (context?.prevAlbums) qc.setQueryData(['albums'], context.prevAlbums)
       if (context?.prevDuplicates) qc.setQueryData(['duplicates'], context.prevDuplicates)
     },
@@ -149,6 +131,7 @@ export function useBulkDeleteAlbums() {
       qc.invalidateQueries({ queryKey: ['albums'] })
       qc.invalidateQueries({ queryKey: ['duplicates'] })
       qc.invalidateQueries({ queryKey: ['stats'] })
+      qc.invalidateQueries({ queryKey: ['deleted'] })
     },
   })
 }
@@ -203,8 +186,12 @@ export function useTestNavidrome() {
 export function useDeleteItem() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: (id: number) => apiFetch<{ ok: boolean; fileDeleted: boolean }>(`/api/items/${id}`, { method: 'DELETE' }),
-    onMutate: async (deletedId) => {
+    mutationFn: ({ id, carry }: { id: number; carry?: CarryAnswer }) => apiFetch<{ ok: boolean; quarantined: number }>(`/api/items/${id}`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(carry ?? {}),
+    }),
+    onMutate: async ({ id: deletedId }) => {
       // Find which album this item belongs to and optimistically remove it from the items cache
       const allQueries = qc.getQueriesData<Item[]>({ queryKey: ['albums'] })
       const snapshot = new Map<string, Item[]>()
@@ -228,6 +215,7 @@ export function useDeleteItem() {
     onSettled: () => {
       qc.invalidateQueries({ queryKey: ['albums'] })
       qc.invalidateQueries({ queryKey: ['stats'] })
+      qc.invalidateQueries({ queryKey: ['deleted'] })
     },
   })
 }

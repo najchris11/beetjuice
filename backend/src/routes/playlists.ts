@@ -1,10 +1,9 @@
 import { Router } from 'express'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { beetsGet } from '../services/beets.js'
+import { getLibrary } from '../services/library.js'
 import { libraryPath, musicPath } from '../lib/files.js'
 import { logger } from '../lib/logger.js'
-import { cache, ALBUMS_TTL } from '../lib/cache.js'
 import { parseM3u, buildM3u } from '../lib/m3u.js'
 import { matchItems } from '../lib/matcher.js'
 import { readFileTagsBatch } from '../lib/tags.js'
@@ -15,12 +14,7 @@ import type { ExportRequest, ExportResult, ParsedEntry, TrackSelection } from '.
 const router = Router()
 
 async function getAllItems(): Promise<Item[]> {
-  const cached = cache.get<Item[]>('items')
-  if (cached) return cached
-  const data = await beetsGet<{ items: Item[] }>('/item/')
-  const items = data.items ?? (data as unknown as Item[])
-  cache.set('items', items, ALBUMS_TTL)
-  return items
+  return (await getLibrary()).items
 }
 
 function makeRelative(absolutePath: string): string | null {

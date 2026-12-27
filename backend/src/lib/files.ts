@@ -27,42 +27,30 @@ export function resolvePath(beetsPath: string): string {
   return lib ? `${lib}/${beetsPath}` : beetsPath
 }
 
-/** Delete a single file. Returns true on success, false if file not found, throws on other errors. */
-export async function deleteFile(filePath: string): Promise<boolean> {
+/** One key per file, however beets wrote its path (relative or absolute, either Unicode form). */
+export const fileKey = (beetsPath: string): string => path.resolve(resolvePath(beetsPath)).normalize('NFC')
+
+/**
+ * Replace a file's contents in one step. Works for a root-owned file in a group-writable folder:
+ * the new file is beetjuice's (giving it back to the old owner needs root, so EPERM is ignored),
+ * keeps the old mode and stays readable by everyone. With `expect`, the file is replaced only if it
+ * still holds exactly that, checked just before the rename (another writer may have changed it).
+ */
+export async function writeAtomic(file: string, text: string, expect?: string): Promise<void> {
+  const old = await fs.stat(file)
+  const tmp = path.join(path.dirname(file), `.${path.basename(file)}.beetjuice-tmp`)
+  await fs.writeFile(tmp, text, 'utf8')
   try {
-    await fs.rm(filePath)
-    return true
-  } catch (err: unknown) {
-    if (isNotFound(err)) return false
+    await fs.chmod(tmp, (old.mode & 0o7777) | 0o044)
+    await fs.chown(tmp, old.uid, old.gid).catch(err => {
+      if ((err as NodeJS.ErrnoException).code !== 'EPERM') throw err
+    })
+    if (expect !== undefined && await fs.readFile(file, 'utf8') !== expect) {
+      throw new Error(`${file} changed while beetjuice was updating it, so it was left as it is`)
+    }
+    await fs.rename(tmp, file)
+  } catch (err) {
+    await fs.rm(tmp, { force: true })
     throw err
   }
-}
-
-/** Delete a directory and all its contents. Returns true on success, false if not found. */
-export async function deleteDir(dirPath: string): Promise<boolean> {
-  try {
-    await fs.rm(dirPath, { recursive: true })
-    return true
-  } catch (err: unknown) {
-    if (isNotFound(err)) return false
-    throw err
-  }
-}
-
-/** Read artwork from a beets artpath. Returns buffer + detected content-type, or null if unavailable. */
-export async function readArtwork(artpath: string): Promise<{ data: Buffer; contentType: string } | null> {
-  if (!artpath) return null
-  try {
-    const resolved = resolvePath(artpath)
-    const data = await fs.readFile(resolved)
-    const ext = path.extname(resolved).toLowerCase()
-    const contentType = ext === '.png' ? 'image/png' : ext === '.gif' ? 'image/gif' : 'image/jpeg'
-    return { data, contentType }
-  } catch {
-    return null
-  }
-}
-
-function isNotFound(err: unknown): boolean {
-  return typeof err === 'object' && err !== null && 'code' in err && (err as NodeJS.ErrnoException).code === 'ENOENT'
 }

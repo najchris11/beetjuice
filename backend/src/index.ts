@@ -9,6 +9,11 @@ import duplicateRoutes from './routes/duplicates.js'
 import statsRoutes from './routes/stats.js'
 import healthRoutes from './routes/health.js'
 import playlistRoutes from './routes/playlists.js'
+import claudePassRoutes from './routes/claudePass.js'
+import deletedRoutes from './routes/deleted.js'
+import { deletionLog, quarantinePath } from './lib/quarantine.js'
+import { checkCarry } from './lib/carryover.js'
+import { dbPath } from './services/library.js'
 import { logger } from './lib/logger.js'
 
 const app = express()
@@ -37,6 +42,8 @@ app.use('/api/duplicates', duplicateRoutes)
 app.use('/api/stats', statsRoutes)
 app.use('/api/health', healthRoutes)
 app.use('/api/playlists', playlistRoutes)
+app.use('/api/deleted', deletedRoutes)
+app.use('/api/claude-pass', claudePassRoutes)
 
 app.get('/api/config', (_req, res) => {
   res.json({
@@ -64,5 +71,12 @@ app.listen(PORT, () => {
   logger.info(`beets api         ${process.env.BEETS_API_URL ?? '(not set — check BEETS_API_URL)'}`)
   logger.info(`music path        ${process.env.MUSIC_PATH ?? '(not set — file deletion disabled)'}`)
   logger.info(`beets lib path    ${process.env.BEETS_LIBRARY_PATH ?? '(not set — defaults to MUSIC_PATH)'}`)
+  logger.info(`beets database    ${dbPath()}`)
+  logger.info(`quarantine        ${quarantinePath()}`)
+  logger.info(`deletion log      ${deletionLog()}`)
   logger.info(`puid/pgid         ${process.env.PUID ?? 99}/${process.env.PGID ?? 100}`)
+  checkCarry().then(
+    detail => logger.info(`carry-over        ${detail === 'off' ? 'off (NAVIDROME_DB_PATH not set): ratings and playlists are lost on delete' : detail}`),
+    err => logger.error(`carry-over        BROKEN, every delete will fail: ${String(err)}`),
+  )
 })

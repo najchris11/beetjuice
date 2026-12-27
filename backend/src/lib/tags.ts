@@ -1,4 +1,4 @@
-import { parseFile } from 'music-metadata'
+import { parseFile, selectCover } from 'music-metadata'
 
 export interface FileTags {
   title: string | null
@@ -21,6 +21,11 @@ export async function readFileTags(filePath: string): Promise<FileTags | null> {
   } catch {
     return null
   }
+}
+
+export async function readCover(filePath: string): Promise<{ data: Buffer; contentType: string } | null> {
+  const cover = selectCover((await parseFile(filePath)).common.picture)
+  return cover && { data: Buffer.from(cover.data), contentType: cover.format }
 }
 
 export async function readFileTagsBatch(filePaths: string[]): Promise<(FileTags | null)[]> {

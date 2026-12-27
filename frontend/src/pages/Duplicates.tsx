@@ -1,11 +1,13 @@
 import { useState, useMemo } from 'react'
-import { Link } from 'react-router-dom'
-import { useDuplicates, useDeleteAlbum } from '../hooks/useBeets.ts'
+import { Link, useSearchParams } from 'react-router-dom'
+import { useDuplicates, useDeleteAlbums } from '../hooks/useBeets.ts'
+import ClaudePass from '../components/ClaudePass.tsx'
 import ConfirmDialog from '../components/ConfirmDialog.tsx'
+import CarryoverDialog, { carryoverOf, withAnswer, type Ask } from '../components/CarryoverDialog.tsx'
 import FormatBadge, { isLossless } from '../components/FormatBadge.tsx'
 import { addToast } from '../hooks/useToast.ts'
 import { formatBitrate, formatDuration, formatSamplerate } from '../utils/format.ts'
-import type { AlbumSummary, DuplicateGroup } from '../types/beets.ts'
+import type { AlbumSummary, CarryAnswer, DuplicateGroup } from '../types/beets.ts'
 
 const reasonConfig: Record<string, { label: string; color: string; icon: string }> = {
   mb_albumid: {
@@ -125,7 +127,7 @@ function DuplicateGroupCard({
   isDismissed,
 }: {
   group: DuplicateGroup
-  onDelete: (album: AlbumSummary) => void
+  onDelete: (album: AlbumSummary, group: DuplicateGroup) => void
   onDismiss: (group: DuplicateGroup) => void
   isDismissed: boolean
 }) {
@@ -207,7 +209,7 @@ function DuplicateGroupCard({
                 )}
               </div>
               <button
-                onClick={() => onDelete(album)}
+                onClick={() => onDelete(album, group)}
                 className="mt-1 text-xs text-red-500/70 hover:text-red-400 transition-colors"
               >
                 Delete this copy
@@ -300,10 +302,30 @@ function saveDismissed(ids: Set<string>): void {
   localStorage.setItem(DISMISSED_KEY, JSON.stringify([...ids]))
 }
 
-export default function Duplicates() {
+function AlbumDuplicates() {
   const { data: groups, isLoading, error } = useDuplicates()
-  const deleteAlbum = useDeleteAlbum()
-  const [confirm, setConfirm] = useState<AlbumSummary | null>(null)
+  const deleteAlbum = useDeleteAlbums()
+  const [confirm, setConfirm] = useState<{ album: AlbumSummary; group: DuplicateGroup } | null>(null)
+  const [ask, setAsk] = useState<Ask | null>(null)
+
+  // The other albums in the group tell the server this one has copies, even if no track matches one
+  const submit = ({ album, group }: { album: AlbumSummary; group: DuplicateGroup }, carry?: CarryAnswer) =>
+    deleteAlbum.mutate({ ids: [album.id], group: group.copies.map(c => c.id), carry }, {
+      onSuccess: (result) => {
+        const detail = result.quarantined > 0
+          ? `"${album.album}" by ${album.albumartist} removed from library and quarantined.`
+          : `"${album.album}" by ${album.albumartist} removed from library (no files found on disk).`
+        addToast('success', 'Album deleted', detail)
+        setConfirm(null)
+        setAsk(null)
+      },
+      onError: (err) => {
+        const conflict = carryoverOf(err)
+        if (conflict) setAsk({ conflict, again: a => submit({ album, group }, withAnswer(carry, a)) })
+        else { addToast('error', 'Delete failed', String(err)); setAsk(null) }
+        setConfirm(null)
+      },
+    })
   const [filter, setFilter] = useState<FilterReason>('all')
   const [dismissed, setDismissed] = useState<Set<string>>(loadDismissed)
   const [showDismissed, setShowDismissed] = useState(false)
@@ -433,7 +455,7 @@ export default function Duplicates() {
           <DuplicateGroupCard
             key={`${group.reason}-${group.copies.map(c => c.id).join('-')}`}
             group={group}
-            onDelete={album => setConfirm(album)}
+            onDelete={(album, group) => setConfirm({ album, group })}
             onDismiss={dismissGroup}
             isDismissed={dismissed.has(groupId(group))}
           />
@@ -450,28 +472,34 @@ export default function Duplicates() {
       {confirm && (
         <ConfirmDialog
           title="Delete album"
-          description={`Permanently delete "${confirm.album}" by ${confirm.albumartist} and all its files?\n\nFormat: ${confirm.formats.join(', ')} · ${confirm.trackCount} tracks · ${formatBitrate(confirm.avgBitrate)}\n\nThis cannot be undone.`}
-          onConfirm={() => {
-            const albumName = confirm.album
-            const artistName = confirm.albumartist
-            deleteAlbum.mutate(confirm.id, {
-              onSuccess: (result) => {
-                const detail = result.filesDeleted
-                  ? `"${albumName}" by ${artistName} removed from library and disk.`
-                  : `"${albumName}" by ${artistName} removed from library (no files found on disk).`
-                addToast('success', 'Album deleted', detail)
-                setConfirm(null)
-              },
-              onError: (err) => {
-                addToast('error', 'Delete failed', String(err))
-                setConfirm(null)
-              },
-            })
-          }}
+          description={`Delete "${confirm.album.album}" by ${confirm.album.albumartist}?\n\nFormat: ${confirm.album.formats.join(', ')} · ${confirm.album.trackCount} tracks · ${formatBitrate(confirm.album.avgBitrate)}\n\nRatings, hearts, plays and playlist spots move to the matching tracks of the copy you keep. Its files move to quarantine and it’s added to the Deleted list.`}
+          onConfirm={() => submit(confirm)}
           onCancel={() => setConfirm(null)}
           loading={deleteAlbum.isPending}
         />
       )}
+      {ask && <CarryoverDialog ask={ask} onCancel={() => setAsk(null)} loading={deleteAlbum.isPending} />}
+    </div>
+  )
+}
+
+export default function Duplicates() {
+  const [params, setParams] = useSearchParams()
+  const view = params.get('view') === 'albums' ? 'albums' : 'claude'
+  return (
+    <div className="max-w-6xl mx-auto space-y-6">
+      <div className="flex gap-2 border-b border-[var(--border-subtle)]">
+        {([['claude', 'Claude’s pass'], ['albums', 'Automatic album scan']] as const).map(([key, label]) => (
+          <button
+            key={key}
+            onClick={() => setParams({ view: key }, { replace: true })}
+            className={`px-3 py-2 -mb-px text-sm font-medium border-b-2 ${view === key ? 'border-purple-400 text-purple-300' : 'border-transparent text-[var(--text-muted)] hover:text-[var(--text-secondary)]'}`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {view === 'claude' ? <ClaudePass /> : <AlbumDuplicates />}
     </div>
   )
 }

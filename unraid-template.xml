@@ -69,6 +69,95 @@
     Required="true"
     Mask="false">/mnt/user/music</Config>
 
+  <Config
+    Name="Beets Database Folder"
+    Target="/beets"
+    Default="/mnt/user/appdata/beets"
+    Mode="ro"
+    Description="Folder on the Unraid host that holds the beets library.db. Read-only."
+    Type="Path"
+    Display="always"
+    Required="true"
+    Mask="false">/mnt/user/appdata/beets</Config>
+
+  <!-- Ratings, plays and playlist spots move to the copy that stays before a duplicate is deleted -->
+  <Config
+    Name="Navidrome Data Folder"
+    Target="/navidrome"
+    Default="/mnt/user/appdata/navidrome"
+    Mode="rw"
+    Description="Navidrome's data folder (holds navidrome.db). Read-write: before a duplicate is deleted, its ratings, hearts, plays and playlist spots are written to the copy that stays. beetjuice runs as 99:100, so once on the host: chgrp 100 navidrome.db navidrome.db-wal navidrome.db-shm and chmod g+w the same three. Leave NAVIDROME_DB_PATH empty to turn this off."
+    Type="Path"
+    Display="always"
+    Required="false"
+    Mask="false">/mnt/user/appdata/navidrome</Config>
+
+  <Config
+    Name="Playlist Specs Folder"
+    Target="/playlist-specs"
+    Default="/mnt/user/appdata/music-apply/state/playlists"
+    Mode="rw"
+    Description="music-apply's saved playlists (state/playlists/*.json). Read-write: entries that point at a deleted copy are moved to the copy that stays, so the next render doesn't undo the change. Once on the host: chgrp -R 100 and chmod -R g+w this folder."
+    Type="Path"
+    Display="always"
+    Required="false"
+    Mask="false">/mnt/user/appdata/music-apply/state/playlists</Config>
+
+  <Config
+    Name="music-apply Lock"
+    Target="/apply.lock"
+    Default="/mnt/user/appdata/music-apply/state/apply.lock"
+    Mode="ro"
+    Description="music-apply's lock file (just this file). beetjuice holds it (flock) while it reads and rewrites playlist files, so music-apply can't render over it; while music-apply runs, deletes are refused. Required when carry-over is on."
+    Type="Path"
+    Display="always"
+    Required="false"
+    Mask="false">/mnt/user/appdata/music-apply/state/apply.lock</Config>
+
+  <Config
+    Name="Navidrome Database"
+    Target="NAVIDROME_DB_PATH"
+    Default="/navidrome/navidrome.db"
+    Mode=""
+    Description="Navidrome's database inside the container. If set and it (or the playlist specs) can't be written, every delete is refused. Empty = no carry-over."
+    Type="Variable"
+    Display="always"
+    Required="false"
+    Mask="false">/navidrome/navidrome.db</Config>
+
+  <Config
+    Name="Navidrome Library ID"
+    Target="NAVIDROME_LIBRARY_ID"
+    Default="7"
+    Mode=""
+    Description="Id of the Navidrome library whose root is BEETS_LIBRARY_PATH (the clean library)."
+    Type="Variable"
+    Display="advanced"
+    Required="false"
+    Mask="false">7</Config>
+
+  <Config
+    Name="music-apply Lock Path"
+    Target="MUSIC_APPLY_LOCK"
+    Default="/apply.lock"
+    Mode=""
+    Description="Where music-apply's lock file is mounted inside the container."
+    Type="Variable"
+    Display="advanced"
+    Required="false"
+    Mask="false">/apply.lock</Config>
+
+  <Config
+    Name="Playlist Specs Path"
+    Target="PLAYLIST_SPECS_PATH"
+    Default="/playlist-specs"
+    Mode=""
+    Description="Where the playlist specs folder is mounted inside the container."
+    Type="Variable"
+    Display="advanced"
+    Required="false"
+    Mask="false">/playlist-specs</Config>
+
   <!-- Advanced -->
   <Config
     Name="PUID"

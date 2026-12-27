@@ -1,10 +1,12 @@
 import { useState } from 'react'
 import { useParams, useNavigate, Link } from 'react-router-dom'
-import { useAlbum, useAlbumItems, useDeleteAlbum, useDeleteItem } from '../hooks/useBeets.ts'
+import { useAlbum, useAlbumItems, useDeleteAlbums, useDeleteItem } from '../hooks/useBeets.ts'
 import FormatBadge from '../components/FormatBadge.tsx'
 import ConfirmDialog from '../components/ConfirmDialog.tsx'
+import CarryoverDialog, { carryoverOf, withAnswer, type Ask } from '../components/CarryoverDialog.tsx'
 import { addToast } from '../hooks/useToast.ts'
 import { formatBytes, formatBitrate, formatDuration, formatSamplerate } from '../utils/format.ts'
+import type { CarryAnswer, Item } from '../types/beets.ts'
 
 function AlbumArtFallback({ name }: { name: string }) {
   const hash = name.split('').reduce((acc, c) => acc + c.charCodeAt(0), 0)
@@ -32,11 +34,47 @@ export default function AlbumDetail() {
 
   const { data: album, isLoading: albumLoading } = useAlbum(albumId)
   const { data: items, isLoading: itemsLoading } = useAlbumItems(albumId)
-  const deleteAlbum = useDeleteAlbum()
+  const deleteAlbum = useDeleteAlbums()
   const deleteItem = useDeleteItem()
 
   const [confirmAlbum, setConfirmAlbum] = useState(false)
   const [confirmItem, setConfirmItem] = useState<number | null>(null)
+  const [ask, setAsk] = useState<Ask | null>(null)
+
+  const failed = (err: Error, again: (a: CarryAnswer) => void) => {
+    const conflict = carryoverOf(err)
+    if (conflict) setAsk({ conflict, again })
+    else { addToast('error', 'Delete failed', String(err)); setAsk(null) }
+  }
+
+  const removeAlbum = (carry?: CarryAnswer) => album && deleteAlbum.mutate({ ids: [album.id], carry }, {
+    onSuccess: (result) => {
+      const detail = result.quarantined > 0
+        ? `"${album.album}" by ${album.albumartist} removed from library and quarantined.`
+        : `"${album.album}" by ${album.albumartist} removed from library (no files found on disk).`
+      addToast('success', 'Album deleted', detail)
+      navigate('/')
+    },
+    onError: (err) => {
+      failed(err, a => removeAlbum(withAnswer(carry, a)))
+      setConfirmAlbum(false)
+    },
+  })
+
+  const removeItem = (item: Item, carry?: CarryAnswer) => deleteItem.mutate({ id: item.id, carry }, {
+    onSuccess: (result) => {
+      const detail = result.quarantined > 0
+        ? `"${item.title}" removed from library and quarantined.`
+        : `"${item.title}" removed from library (no file found on disk).`
+      addToast('success', 'Track deleted', detail)
+      setConfirmItem(null)
+      setAsk(null)
+    },
+    onError: (err) => {
+      failed(err, a => removeItem(item, withAnswer(carry, a)))
+      setConfirmItem(null)
+    },
+  })
 
   if (albumLoading || itemsLoading) {
     return (
@@ -157,7 +195,7 @@ export default function AlbumDetail() {
                 <td className="px-4 py-3">
                   <button
                     onClick={() => setConfirmItem(item.id)}
-                    className="opacity-0 group-hover:opacity-100 text-[var(--text-muted)] hover:text-red-400 transition-all text-xs"
+                    className="[@media(hover:hover)]:opacity-0 group-hover:opacity-100 text-[var(--text-muted)] hover:text-red-400 transition-all text-xs"
                   >
                     Delete
                   </button>
@@ -172,22 +210,8 @@ export default function AlbumDetail() {
       {confirmAlbum && (
         <ConfirmDialog
           title="Delete album"
-          description={`Permanently delete "${album.album}" by ${album.albumartist} and all its files? This cannot be undone.`}
-          onConfirm={() => {
-            deleteAlbum.mutate(album.id, {
-              onSuccess: (result) => {
-                const detail = result.filesDeleted
-                  ? `"${album.album}" by ${album.albumartist} removed from library and disk.`
-                  : `"${album.album}" by ${album.albumartist} removed from library (no files found on disk).`
-                addToast('success', 'Album deleted', detail)
-                navigate('/')
-              },
-              onError: (err) => {
-                addToast('error', 'Delete failed', String(err))
-                setConfirmAlbum(false)
-              },
-            })
-          }}
+          description={`Delete "${album.album}" by ${album.albumartist}? Its files move to quarantine and it’s added to the Deleted list.`}
+          onConfirm={() => removeAlbum()}
           onCancel={() => setConfirmAlbum(false)}
           loading={deleteAlbum.isPending}
         />
@@ -197,26 +221,14 @@ export default function AlbumDetail() {
       {confirmItem !== null && confirmItemData && (
         <ConfirmDialog
           title="Delete track"
-          description={`Permanently delete "${confirmItemData.title}" and its file? This cannot be undone.`}
-          onConfirm={() => {
-            deleteItem.mutate(confirmItem, {
-              onSuccess: (result) => {
-                const detail = result.fileDeleted
-                  ? `"${confirmItemData.title}" removed from library and disk.`
-                  : `"${confirmItemData.title}" removed from library (no file found on disk).`
-                addToast('success', 'Track deleted', detail)
-                setConfirmItem(null)
-              },
-              onError: (err) => {
-                addToast('error', 'Delete failed', String(err))
-                setConfirmItem(null)
-              },
-            })
-          }}
+          description={`Delete "${confirmItemData.title}"? Its file moves to quarantine and it’s added to the Deleted list.`}
+          onConfirm={() => removeItem(confirmItemData)}
           onCancel={() => setConfirmItem(null)}
           loading={deleteItem.isPending}
         />
       )}
+
+      {ask && <CarryoverDialog ask={ask} onCancel={() => setAsk(null)} loading={deleteAlbum.isPending || deleteItem.isPending} />}
     </div>
   )
 }
