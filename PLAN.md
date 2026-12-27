@@ -1,3 +1,5 @@
+> **Historical.** These are early planning notes, kept for reference and partly out of date (deletion, API routes, Node version, configuration). See the [README](README.md) for how beetjuice works now.
+
 # beetjuice — Implementation Plan
 
 A React + Express web app for managing a beets music library. Companion to beets-flask (which handles importing). Beetjuice handles library browsing, duplicate awareness, and deletion. Runs as a Docker container on Unraid.

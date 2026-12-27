@@ -4,6 +4,8 @@ description: Goals, stack, and constraints for the beetjuice beets library manag
 type: project
 ---
 
+> **Historical.** These are early planning notes, kept for reference and partly out of date (deletion, API routes, Node version, configuration). See the [README](../README.md) for how beetjuice works now.
+
 Beetjuice is a React + Express local web app for managing a beets music library. It's a companion to beets-flask (which handles importing) — beetjuice handles browsing, duplicate awareness, and deletion.
 
 **Why:** beets-flask is great for importing but not ergonomic for library management (dupes, deletion, browsing).

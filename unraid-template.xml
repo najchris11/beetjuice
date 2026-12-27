@@ -6,7 +6,7 @@
   <Network>bridge</Network>
   <Shell>sh</Shell>
   <Privileged>false</Privileged>
-  <Overview>Web UI for browsing and managing a beets music library. Handles duplicate detection, library browsing, and safe file deletion. Companion to beets-flask (which handles importing). Requires the beets web plugin running with readonly: no.</Overview>
+  <Overview>Personal tool, custom made for one server and shared as inspiration, not a supported product. Web UI for browsing a beets music library, finding duplicates and removing unwanted copies. Requires the beets web plugin running with readonly: no. WARNING: the published :latest image is built from the main branch and deletes files permanently until the quarantine-deletes branch is merged; build that branch yourself to have deleted files moved to a quarantine folder instead. It has no login: keep it on a private network. It can write directly to Navidrome's database: clear NAVIDROME_DB_PATH unless you also run the author's private music-apply scripts. See the README first.</Overview>
   <Category>MediaApp:Music</Category>
   <WebUI>http://[IP]:[PORT:3001]/</WebUI>
   <Icon>https://raw.githubusercontent.com/najchris11/beetjuice/main/frontend/public/favicon.ico</Icon>
