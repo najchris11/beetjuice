@@ -5,7 +5,7 @@ import ClaudePass from '../components/ClaudePass.tsx'
 import ConfirmDialog from '../components/ConfirmDialog.tsx'
 import CarryoverDialog, { carryoverOf, withAnswer, type Ask } from '../components/CarryoverDialog.tsx'
 import FormatBadge, { isLossless } from '../components/FormatBadge.tsx'
-import { addToast } from '../hooks/useToast.ts'
+import { addToast, toastQueued } from '../hooks/useToast.ts'
 import { formatBitrate, formatDuration, formatSamplerate } from '../utils/format.ts'
 import type { AlbumSummary, CarryAnswer, DuplicateGroup } from '../types/beets.ts'
 
@@ -315,7 +315,8 @@ function AlbumDuplicates() {
         const detail = result.quarantined > 0
           ? `"${album.album}" by ${album.albumartist} removed from library and quarantined.`
           : `"${album.album}" by ${album.albumartist} removed from library (no files found on disk).`
-        addToast('success', 'Album deleted', detail)
+        if (result.queued) toastQueued(`"${album.album}"`)
+        else addToast('success', 'Album deleted', detail)
         setConfirm(null)
         setAsk(null)
       },

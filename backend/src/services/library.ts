@@ -24,6 +24,10 @@ const ITEM_COLUMNS = `id, title, artist, albumartist, album, album_id, track, di
   samplerate, bitdepth, length, cast(path as text) as path, mb_trackid, mb_albumid, isrc, label, albumtype, media, disctotal, channels`
 
 let cached: { stamp: string; library: Library } | undefined
+/** The album rows a library was built from, to build it again with fewer tracks. */
+const rowsOf = new WeakMap<Library, AlbumRow[]>()
+
+type AlbumRow = Record<string, unknown>
 
 /** Same object until the database file changes, so callers can key derived data on it. */
 export async function getLibrary(): Promise<Library> {
@@ -33,8 +37,18 @@ export async function getLibrary(): Promise<Library> {
   return cached.library
 }
 
-export async function getAlbumItems(albumId: number): Promise<Item[]> {
-  return (await getLibrary()).byAlbum.get(albumId) ?? []
+/** Read the database again next time: two writes can share a timestamp and leave the size as it was. */
+export function invalidateLibrary(): void {
+  cached = undefined
+}
+
+/** The same library without these tracks; albums left with no track go too. */
+export async function libraryWithout(hidden: Set<number>): Promise<Library> {
+  const full = await getLibrary()
+  if (hidden.size === 0) return full
+  const view = build(full.items.filter(i => !hidden.has(i.id)), rowsOf.get(full)!)
+  view.albums = view.albums.filter(a => view.byAlbum.has(a.id) || !full.byAlbum.has(a.id))
+  return view
 }
 
 function open(): DatabaseSync {
@@ -50,44 +64,49 @@ function read(): Library {
     const rows = db.prepare(
       'SELECT id, album, albumartist, year, genres, mb_albumid, label, albumtype, disctotal FROM albums'
     ).all()
-
-    const byAlbum = new Map<number, Item[]>()
-    const loose = new Map<string, Item[]>()
-    for (const item of items) {
-      const add = <K>(map: Map<K, Item[]>, key: K) => {
-        const list = map.get(key)
-        if (list) list.push(item)
-        else map.set(key, [item])
-      }
-      if (item.album_id != null) add(byAlbum, item.album_id)
-      else add(loose, `${item.albumartist || item.artist}\0${item.album || item.title}`)
-    }
-
-    const albums = rows.map(r => {
-      const album = { ...r, genre: genre(r.genres) } as unknown as Album
-      return enrichAlbum(album, byAlbum.get(album.id) ?? [])
-    })
-
-    const singles: AlbumSummary[] = []
-    for (const group of loose.values()) {
-      const first = group[0]
-      const id = -Math.min(...group.map(i => i.id))
-      byAlbum.set(id, group)
-      singles.push(enrichAlbum({
-        id,
-        album: first.album || first.title,
-        albumartist: first.albumartist || first.artist,
-        year: first.year,
-        genre: first.genre,
-        mb_albumid: first.mb_albumid,
-        label: first.label,
-        albumtype: first.albumtype,
-      }, group))
-    }
-    return { albums, singles, items, byAlbum }
+    const library = build(items, rows)
+    rowsOf.set(library, rows)
+    return library
   } finally {
     db.close()
   }
+}
+
+function build(items: Item[], rows: AlbumRow[]): Library {
+  const byAlbum = new Map<number, Item[]>()
+  const loose = new Map<string, Item[]>()
+  for (const item of items) {
+    const add = <K>(map: Map<K, Item[]>, key: K) => {
+      const list = map.get(key)
+      if (list) list.push(item)
+      else map.set(key, [item])
+    }
+    if (item.album_id != null) add(byAlbum, item.album_id)
+    else add(loose, `${item.albumartist || item.artist}\0${item.album || item.title}`)
+  }
+
+  const albums = rows.map(r => {
+    const album = { ...r, genre: genre(r.genres) } as unknown as Album
+    return enrichAlbum(album, byAlbum.get(album.id) ?? [])
+  })
+
+  const singles: AlbumSummary[] = []
+  for (const group of loose.values()) {
+    const first = group[0]
+    const id = -Math.min(...group.map(i => i.id))
+    byAlbum.set(id, group)
+    singles.push(enrichAlbum({
+      id,
+      album: first.album || first.title,
+      albumartist: first.albumartist || first.artist,
+      year: first.year,
+      genre: first.genre,
+      mb_albumid: first.mb_albumid,
+      label: first.label,
+      albumtype: first.albumtype,
+    }, group))
+  }
+  return { albums, singles, items, byAlbum }
 }
 
 /** Which of these item ids are still in the database right now (no cache). */

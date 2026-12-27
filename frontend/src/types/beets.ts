@@ -127,6 +127,24 @@ export interface Carryover {
   unmatched: CarryBrief[]
 }
 
+/** A delete waiting for music-apply, or one that stopped and needs the user. */
+export interface QueuedDelete {
+  id: string
+  at: string
+  label: string
+  state: 'waiting' | 'question' | 'failed'
+  error?: string
+  conflict?: Carryover
+  tracks: number
+}
+
+export interface DeleteResult {
+  ok: boolean
+  quarantined: number
+  /** Tracks put in the queue instead of deleted now. */
+  queued: number
+}
+
 /**
  * Sent back with the delete. A null keeper deletes the track without carrying anything over;
  * allowUnmatched lists the tracks with no other copy the user saw and agreed to lose.

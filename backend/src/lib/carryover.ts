@@ -23,12 +23,19 @@ export const specsPath = () => process.env.PLAYLIST_SPECS_PATH || '/playlist-spe
 /** music-apply holds this (flock) for its whole run, renders included. */
 export const applyLock = () => process.env.MUSIC_APPLY_LOCK || '/apply.lock'
 
+/** music-apply is running, so nothing was changed. */
+export class LockBusyError extends Error {
+  constructor() {
+    super('music-apply is running, try again in a minute')
+  }
+}
+
 /**
  * Take music-apply's lock, so it can't render playlists while beetjuice reads and rewrites them.
  * A `flock` child holds it until the returned release is called (or beetjuice exits). Retries
  * briefly, then fails.
  */
-export async function holdApplyLock(): Promise<() => Promise<void>> {
+export async function holdApplyLock(attempts = 5): Promise<() => Promise<void>> {
   for (let attempt = 1; ; attempt++) {
     const child = spawn('flock', ['-n', applyLock(), 'sh', '-c', 'echo locked; exec cat >/dev/null'])
     let stderr = ''
@@ -40,7 +47,7 @@ export async function holdApplyLock(): Promise<() => Promise<void>> {
     })
     if (code === 'locked') return () => new Promise(r => { child.once('exit', () => r()); child.stdin.end() })
     if (code !== 1 || stderr) throw new Error(`can't take music-apply's lock ${applyLock()}: ${stderr.trim() || code}`)
-    if (attempt === 5) throw new Error('music-apply is running, try again in a minute')
+    if (attempt >= attempts) throw new LockBusyError()
     await new Promise(r => setTimeout(r, 300))
   }
 }
@@ -179,14 +186,16 @@ async function writeJournal(file: string, body: object): Promise<void> {
 /**
  * Read-only pre-flight: works out the copy that stays for every removed track that has something
  * to pass on, and checks that every write can be made. Undefined when carry-over isn't configured.
+ * `avoid`: tracks queued for deletion, so not offered as the copy that stays.
  */
-export async function prepareCarry(items: Item[], removal: Removal, library: Item[]): Promise<Carry | undefined> {
+export async function prepareCarry(items: Item[], removal: Removal, library: Item[], avoid: Set<number> = new Set()): Promise<Carry | undefined> {
   if (!navidromeDb()) return undefined
   await checkCarry()
   const db = openDb(navidromeDb())
   try {
-    const ctx = await context(db, library, items)
-    const pairs = choose(ctx, items, removal, library)
+    const ctx = await context(db, library, items, avoid)
+    const keepable = library.filter(i => !avoid.has(i.id))
+    const pairs = choose(ctx, items, removal, keepable)
     await resolveIds(ctx, pairs)
     const c = compute(ctx, pairs) // throws if any write can't be made
     for (const f of c.files) {
@@ -195,7 +204,7 @@ export async function prepareCarry(items: Item[], removal: Removal, library: Ite
           + (f.file.startsWith(path.resolve(specsPath())) ? FIX_SPECS : 'Make the folder group-writable for group 100.'))
       })
     }
-    return carrier(ctx, pairs, () => choose(ctx, items, removal, library))
+    return carrier(ctx, pairs, () => choose(ctx, items, removal, keepable))
   } catch (err) {
     db.close()
     throw err
@@ -213,9 +222,9 @@ interface Ctx {
   remaining: Set<string>
 }
 
-async function context(db: DatabaseSync, library: Item[], items: Item[]): Promise<Ctx> {
+async function context(db: DatabaseSync, library: Item[], items: Item[], avoid: Set<number>): Promise<Ctx> {
   const byPath = new Map(library.map(i => [absPath(i).normalize('NFC'), i]))
-  const removing = new Set(items.map(i => i.id))
+  const removing = new Set([...avoid, ...items.map(i => i.id)])
   const remaining = new Set(library.filter(i => !removing.has(i.id)).map(recKey).filter(k => k !== undefined))
   const ctx: Ctx = { db, byPath, specs: [], explicit: new Map(), m3us: new Map(), remaining }
   const rendered = path.resolve(libraryPath(), '_playlists')

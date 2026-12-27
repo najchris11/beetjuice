@@ -2,10 +2,11 @@ import { randomBytes } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { beetsDelete } from '../services/beets.js'
-import { existingIds, explicitFlags, getLibrary, itemsSharingFiles } from '../services/library.js'
-import { carryoverBody, holdApplyLock, navidromeDb, prepareCarry, unfinishedJournals, type Removal } from './carryover.js'
-import { fileKey, libraryPath, musicPath, resolvePath } from './files.js'
+import { existingIds, explicitFlags, getLibrary, invalidateLibrary, itemsSharingFiles } from '../services/library.js'
+import { carryoverBody, CarryoverError, holdApplyLock, LockBusyError, navidromeDb, prepareCarry, unfinishedJournals, type Removal } from './carryover.js'
+import { exists, fileKey, libraryPath, moveFile, musicPath, resolvePath } from './files.js'
 import { logger } from './logger.js'
+import { jobRemoval, newJob, readJobs, refsMatch, waitingIds, withAnswer, writeJobs, type Job } from './queue.js'
 import type { Item } from '../types/beets.js'
 
 /** One JSON line per removed track. Same fields as the music-apply `excluded.jsonl` ledger. */
@@ -54,19 +55,153 @@ export function deleteFailure(err: unknown): { status: number; body: object } | 
 // so a second request for the same tracks sees them gone instead of carrying their plays over twice.
 let queue: Promise<unknown> = Promise.resolve()
 
-export function quarantineItems(resolve: () => Promise<{ items: Item[]; removal: Removal }>): Promise<{ removed: number; quarantined: number }> {
-  const run = queue.then(async () => {
-    const { items, removal } = await resolve()
-    return removeNow(items, removal)
-  })
+function inTurn<T>(step: () => Promise<T>): Promise<T> {
+  const run = queue.then(step)
   queue = run.catch(() => {})
   return run
+}
+
+type Resolve = () => Promise<{ items: Item[]; removal: Removal }>
+
+/** Delete now, or fail (LockBusyError while music-apply runs). */
+export function quarantineItems(resolve: Resolve): Promise<{ removed: number; quarantined: number }> {
+  return inTurn(() => underLock(async () => {
+    const { items, removal } = await resolve()
+    return removeNow(items, removal)
+  }))
+}
+
+/**
+ * music-apply changes the library and renders playlists under its lock. Hold it from before the tracks
+ * are looked up until the delete has settled, so what was checked is what gets deleted.
+ */
+async function underLock<T>(work: () => Promise<T>, attempts?: number): Promise<T> {
+  const release = navidromeDb() ? await holdApplyLock(attempts) : undefined
+  try {
+    invalidateLibrary()
+    return await work()
+  } finally {
+    await release?.()
+  }
+}
+
+/**
+ * Delete now, or put the delete in the queue while music-apply runs or older deletes wait: order
+ * matters, since ratings move to the copy that stays. Refusals and questions still come back at once.
+ */
+export function deleteOrQueue(resolve: Resolve): Promise<{ removed: number; quarantined: number; queued: number }> {
+  return inTurn(async () => {
+    const waiting = waitingIds()
+    if (waiting.size === 0) {
+      try {
+        return await underLock(async () => {
+          const { items, removal } = await resolve()
+          return { ...await removeNow(items, removal), queued: 0 }
+        })
+      } catch (err) {
+        if (!(err instanceof LockBusyError)) throw err
+      }
+    }
+    const { items, removal } = await resolve()
+    if (items.some(i => waiting.has(i.id))) throw new StaleError(409, 'Some of these tracks are already waiting to be deleted.')
+    await check(items)
+    const library = (await getLibrary()).items
+    const carry = await prepareCarry(items, removal, library, waiting)
+    carry?.close()
+    const job = newJob(items, removal, library)
+    writeJobs([...readJobs(), job])
+    logger.info(`queued ${job.label} (${items.length} tracks) until music-apply is done`)
+    return { removed: 0, quarantined: 0, queued: items.length }
+  })
+}
+
+/** Run the waiting deletes, oldest first, until music-apply gets in the way. */
+export async function drain(): Promise<void> {
+  for (const { id } of readJobs().filter(j => j.state === 'waiting')) {
+    if (!await inTurn(() => runJob(id))) return
+  }
+}
+
+/** False when music-apply is running, so the rest has to wait too. */
+async function runJob(id: string): Promise<boolean> {
+  const job = readJobs().find(j => j.id === id && j.state === 'waiting')
+  if (!job) return true // cancelled
+  const update = (change?: Partial<Job>) => writeJobs(readJobs().flatMap(j => j.id !== id ? [j] : change ? [{ ...j, ...change }] : []))
+  try {
+    await underLock(async () => {
+      const byId = new Map((await getLibrary()).items.map(i => [i.id, i]))
+      // Already gone: beetjuice stopped right after this delete, or they were removed elsewhere
+      if (!job.items.some(r => byId.has(r.id))) {
+        const open = await unfinishedJournals(quarantinePath())
+        if (open.length > 0) throw unfinished(open)
+        return
+      }
+      if (!refsMatch(job.items, byId)) throw new StaleError(409, 'These tracks changed while waiting, so nothing was deleted.')
+      await removeNow(job.items.map(r => byId.get(r.id)!), jobRemoval(job, byId))
+    }, 1)
+    update()
+  } catch (err) {
+    if (err instanceof LockBusyError) return false
+    if (err instanceof CarryoverError) {
+      update({ state: 'question', error: err.message, conflict: { needsKeeper: err.needsKeeper, unmatched: err.unmatched } })
+    } else {
+      logger.error(`queued delete of ${job.label} failed: ${String(err)}`)
+      update({ state: 'failed', error: err instanceof StaleError ? err.message : String(err), conflict: undefined })
+    }
+  }
+  return true
+}
+
+/** Cancel a waiting delete or dismiss a failed one. Waits its turn, so it never cuts into a running delete. */
+export function cancelJob(id: string): Promise<void> {
+  return inTurn(async () => {
+    const jobs = readJobs()
+    if (!jobs.some(j => j.id === id)) throw new StaleError(404, 'This delete is no longer in the queue. It may have just finished.')
+    writeJobs(jobs.filter(j => j.id !== id))
+  })
+}
+
+/** Try a stopped delete again, adding any new answers to the earlier ones. */
+export function retryJob(id: string, answer: Pick<Removal, 'keepers' | 'allowUnmatched'>): Promise<void> {
+  return inTurn(async () => {
+    const jobs = readJobs()
+    const job = jobs.find(j => j.id === id)
+    if (!job) throw new StaleError(404, 'This delete is no longer in the queue.')
+    const waiting = waitingIds()
+    if (job.state !== 'waiting' && job.items.some(r => waiting.has(r.id))) {
+      throw new StaleError(409, 'Some of these tracks are already waiting in another delete.')
+    }
+    const next = withAnswer(job, answer, (await getLibrary()).items)
+    writeJobs(jobs.map(j => j.id === id ? next : j))
+  })
+}
+
+/** Start the worker. Waiting deletes from before a restart are picked up too. */
+export function startQueue(everyMs = 5000): void {
+  let busy = false
+  const tick = async () => {
+    if (busy) return
+    busy = true
+    try {
+      await drain()
+    } catch (err) {
+      logger.error(`delete queue: ${String(err)}`)
+    } finally {
+      busy = false
+    }
+  }
+  void tick()
+  setInterval(tick, everyMs).unref()
 }
 
 interface Move { from: string; to: string }
 interface Planned { item: Item; src: string; dest: string; moves: Move[] }
 
-async function removeNow(items: Item[], removal: Removal) {
+const unfinished = (open: string[]) =>
+  new Error(`an earlier carry-over did not finish (${open.join(', ')}); check Navidrome against it, then set its "state" to "done"`)
+
+/** Everything that can refuse a delete before anything is touched. Returns the real library folder. */
+async function check(items: Item[]): Promise<string> {
   if (items.length === 0) throw new StaleError(404, 'Nothing to delete. Reload and try again.')
   const present = existingIds(items.map(i => i.id))
   if (present.size !== items.length) throw new StaleError(409, 'Some of these tracks were already deleted. Reload and try again.')
@@ -80,40 +215,42 @@ async function removeNow(items: Item[], removal: Removal) {
   // An unmounted share would make every file look "already gone"
   if ((await fs.readdir(root)).length === 0) throw new Error(`library folder ${root} is empty; is it mounted?`)
   await checkLog()
+  // Until someone has checked an unfinished carry-over, nothing is deleted
+  const open = await unfinishedJournals(quarantinePath())
+  if (open.length > 0) throw unfinished(open)
+  for (const item of items) await sourceOf(item, root)
+  return root
+}
 
+/** The track's file, which must be inside the library folder (also through symlinks). */
+async function sourceOf(item: Item, root: string): Promise<string> {
+  const src = path.resolve(resolvePath(item.path))
+  const real = await fs.realpath(src).catch(ignoreMissing)
+  if (!inside(path.resolve(libraryPath()), src) || (real && !inside(root, real))) {
+    throw new Error(`refused: ${src} is not in the library folder`)
+  }
+  return src
+}
+
+/** Runs under music-apply's lock. */
+async function removeNow(items: Item[], removal: Removal) {
+  const root = await check(items)
   const at = new Date()
   const batch = `${at.toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-')}-${randomBytes(4).toString('hex')}-beetjuice`
 
   // Check every path before touching any file
   const plan: Planned[] = []
   for (const item of items) {
-    const src = path.resolve(resolvePath(item.path))
-    const real = await fs.realpath(src).catch(ignoreMissing)
-    if (!inside(path.resolve(libraryPath()), src) || (real && !inside(root, real))) {
-      throw new Error(`refused: ${src} is not in the library folder`)
-    }
+    const src = await sourceOf(item, root)
     plan.push({ item, src, dest: path.join(quarantinePath(), batch, path.relative(path.resolve(libraryPath()), src)), moves: [] })
   }
 
-  // music-apply renders playlists under its lock: hold it from the first read of a playlist file
-  // until the delete has settled, so neither overwrites the other
-  const release = navidromeDb() ? await holdApplyLock() : undefined
+  // Ratings and playlist spots go to the copy that stays first; if that fails, nothing moves
+  const carry = await prepareCarry(items, removal, (await getLibrary()).items)
   try {
-    // Until someone has checked an unfinished carry-over, nothing is deleted
-    const open = await unfinishedJournals(quarantinePath())
-    if (open.length > 0) {
-      throw new Error(`an earlier carry-over did not finish (${open.join(', ')}); check Navidrome against it, then set its "state" to "done"`)
-    }
-
-    // Ratings and playlist spots go to the copy that stays first; if that fails, nothing moves
-    const carry = await prepareCarry(items, removal, (await getLibrary()).items)
-    try {
-      return await moveAndRemove(items, plan, batch, at, carry)
-    } finally {
-      carry?.close()
-    }
+    return await moveAndRemove(items, plan, batch, at, carry)
   } finally {
-    await release?.()
+    carry?.close()
   }
 }
 
@@ -135,6 +272,7 @@ async function moveAndRemove(items: Item[], plan: Planned[], batch: string, at: 
   } catch (err) {
     failure = err
   }
+  invalidateLibrary()
 
   // The database decides: whatever is still in it gets its files back
   const kept = existingIds(items.map(i => i.id))
@@ -142,7 +280,7 @@ async function moveAndRemove(items: Item[], plan: Planned[], batch: string, at: 
   // By path, not by entry: when two entries in this batch share a file, only the first one moved it
   const keptFiles = new Set(plan.filter(p => kept.has(p.item.id)).map(p => fileKey(p.item.path)))
   for (const p of plan) {
-    if (keptFiles.has(fileKey(p.item.path))) for (const m of p.moves.splice(0).reverse()) await rename(m.to, m.from)
+    if (keptFiles.has(fileKey(p.item.path))) for (const m of p.moves.splice(0).reverse()) await moveFile(m.to, m.from)
   }
   // Tracks that stay keep what they had: take back what was carried over for them only
   let carryNote = ''
@@ -215,18 +353,8 @@ export async function checkLog(): Promise<void> {
 async function move(p: Planned, from: string, to: string): Promise<void> {
   if (!(await exists(from))) return
   await fs.mkdir(path.dirname(to), { recursive: true })
-  await rename(from, to)
+  await moveFile(from, to)
   p.moves.push({ from, to })
-}
-
-async function rename(from: string, to: string): Promise<void> {
-  try {
-    await fs.rename(from, to)
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'EXDEV') throw err
-    await fs.copyFile(from, to, fs.constants.COPYFILE_EXCL)
-    await fs.rm(from)
-  }
 }
 
 /** rename() overwrites silently, so pick a name that isn't taken. */
@@ -253,7 +381,6 @@ async function pruneEmptyDirs(dirs: string[]): Promise<void> {
 
 const inside = (root: string, p: string) => p.startsWith(root.replace(/\/+$/, '') + '/')
 const withExt = (file: string, ext: string) => file.slice(0, file.length - path.extname(file).length) + ext
-const exists = (file: string) => fs.lstat(file).then(() => true, () => false)
 
 function ignoreMissing(err: NodeJS.ErrnoException): undefined {
   if (err.code === 'ENOENT') return undefined

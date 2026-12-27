@@ -1,8 +1,8 @@
 import { Router } from 'express'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { getLibrary } from '../services/library.js'
-import { libraryPath, musicPath } from '../lib/files.js'
+import { visibleLibrary } from '../lib/queue.js'
+import { exists, libraryPath, moveFile, musicPath } from '../lib/files.js'
 import { logger } from '../lib/logger.js'
 import { parseM3u, buildM3u } from '../lib/m3u.js'
 import { matchItems } from '../lib/matcher.js'
@@ -14,7 +14,7 @@ import type { ExportRequest, ExportResult, ParsedEntry, TrackSelection } from '.
 const router = Router()
 
 async function getAllItems(): Promise<Item[]> {
-  return (await getLibrary()).items
+  return (await visibleLibrary()).items
 }
 
 function makeRelative(absolutePath: string): string | null {
@@ -128,8 +128,9 @@ router.post('/export', async (req, res) => {
   // Resolve each track to a relative path, staging unmatched files as needed
   const resolved: { title: string; artist: string; duration: number | null; relativePath: string }[] = []
 
+  const staged = new Map<string, string>()
   for (const track of tracks) {
-    const rel = await resolveTrackPath(track, sourceRoot, stagingDir, result)
+    const rel = await resolveTrackPath(track, sourceRoot, stagingDir, staged, result)
     if (rel) {
       resolved.push({ title: track.title, artist: track.artist, duration: track.duration, relativePath: rel })
     }
@@ -226,6 +227,8 @@ async function resolveTrackPath(
   track: TrackSelection,
   sourceRoot: string | null,
   stagingDir: string | null,
+  /** Files already staged by this export: where each source went. */
+  staged: Map<string, string>,
   result: ExportResult,
 ): Promise<string | null> {
   if (track.mode === 'library') {
@@ -255,9 +258,12 @@ async function resolveTrackPath(
   }
 
   try {
-    await fs.mkdir(stagingDir, { recursive: true })
-    const stagedAudio = await moveFile(track.sourcePath, path.join(stagingDir, path.basename(track.sourcePath)))
-    await moveSidecarLrc(track.sourcePath, stagingDir)
+    const source = path.resolve(track.sourcePath)
+    let stagedAudio = staged.get(source)
+    if (!stagedAudio) {
+      stagedAudio = await stage(source, stagingDir)
+      staged.set(source, stagedAudio)
+    }
     const rel = makeRelative(stagedAudio)
     if (rel) {
       result.stagedFiles++
@@ -271,30 +277,33 @@ async function resolveTrackPath(
   return null
 }
 
-async function moveSidecarLrc(sourcePath: string, stagingDir: string): Promise<void> {
-  const sidecarSource = sourcePath.replace(/\.[^.\/]+$/, '.lrc')
-  try {
-    await fs.access(sidecarSource)
-  } catch {
-    return
-  }
-  const sidecarDest = path.join(stagingDir, path.basename(sidecarSource))
-  await moveFile(sidecarSource, sidecarDest)
+// One at a time, so two exports can't both find the same name free
+let staging: Promise<unknown> = Promise.resolve()
+
+function stage(source: string, stagingDir: string): Promise<string> {
+  const run = staging.then(() => stageNow(source, stagingDir))
+  staging = run.catch(() => {})
+  return run
 }
 
-async function moveFile(sourcePath: string, destPath: string): Promise<string> {
-  await fs.rm(destPath, { force: true })
-  try {
-    await fs.rename(sourcePath, destPath)
-  } catch (err) {
-    const code = typeof err === 'object' && err && 'code' in err ? (err as NodeJS.ErrnoException).code : undefined
-    if (code !== 'EXDEV') {
-      throw err
-    }
-    await fs.copyFile(sourcePath, destPath)
-    await fs.unlink(sourcePath)
+/** Move a file and its .lrc into the staging folder. Never replaces anything there: a taken name gets a number. */
+async function stageNow(source: string, stagingDir: string): Promise<string> {
+  if (path.dirname(source) === path.resolve(stagingDir)) {
+    await fs.access(source)
+    return source
   }
-  return destPath
+  const { name, ext } = path.parse(source)
+  const lyrics = path.join(path.dirname(source), `${name}.lrc`)
+  const hasLyrics = ext !== '.lrc' && await exists(lyrics)
+  await fs.access(source)
+  await fs.mkdir(stagingDir, { recursive: true })
+  for (let n = 1; ; n++) {
+    const stem = path.join(stagingDir, n === 1 ? name : `${name} (${n})`)
+    if (await exists(stem + ext) || (hasLyrics && await exists(`${stem}.lrc`))) continue
+    await moveFile(source, stem + ext)
+    if (hasLyrics) await moveFile(lyrics, `${stem}.lrc`)
+    return stem + ext
+  }
 }
 
 function sanitizeFilename(name: string): string {

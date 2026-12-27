@@ -4,7 +4,7 @@ import type { AlbumSummary, CarryAnswer } from '../types/beets.ts'
 import AlbumCard from '../components/AlbumCard.tsx'
 import ConfirmDialog from '../components/ConfirmDialog.tsx'
 import CarryoverDialog, { carryoverOf, withAnswer, type Ask } from '../components/CarryoverDialog.tsx'
-import { addToast } from '../hooks/useToast.ts'
+import { addToast, toastQueued } from '../hooks/useToast.ts'
 import { formatBytes } from '../utils/format.ts'
 
 type SortKey = 'artist' | 'album' | 'year-desc' | 'year-asc' | 'size-desc' | 'size-asc'
@@ -112,8 +112,10 @@ export default function Library() {
   // One batch, so a selected album is never the copy that keeps the ratings
   const handleBulkDelete = (ids = [...selected], carry?: CarryAnswer) => {
     bulkDelete.mutate({ ids, carry }, {
-      onSuccess: () => {
-        addToast('success', `Deleted ${ids.length} album${ids.length !== 1 ? 's' : ''}`, '')
+      onSuccess: result => {
+        const what = `${ids.length} album${ids.length !== 1 ? 's' : ''}`
+        if (result.queued) toastQueued(what)
+        else addToast('success', `Deleted ${what}`, '')
         exitSelectMode()
         setConfirmBulk(false)
         setAsk(null)

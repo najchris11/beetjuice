@@ -1,6 +1,5 @@
 import 'dotenv/config'
 import express, { type Request, type Response, type NextFunction } from 'express'
-import cors from 'cors'
 import path from 'path'
 import { fileURLToPath } from 'url'
 import albumRoutes from './routes/albums.js'
@@ -11,16 +10,18 @@ import healthRoutes from './routes/health.js'
 import playlistRoutes from './routes/playlists.js'
 import claudePassRoutes from './routes/claudePass.js'
 import deletedRoutes from './routes/deleted.js'
-import { deletionLog, quarantinePath } from './lib/quarantine.js'
+import queueRoutes from './routes/queue.js'
+import { deletionLog, quarantinePath, startQueue } from './lib/quarantine.js'
 import { checkCarry } from './lib/carryover.js'
 import { dbPath } from './services/library.js'
 import { logger } from './lib/logger.js'
+import { sameSiteOnly } from './lib/sameSite.js'
 
 const app = express()
 const PORT = process.env.PORT ?? 3001
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
-app.use(cors())
+app.use(sameSiteOnly)
 app.use(express.json())
 
 // Request logger — one line per request with method, path, status, duration
@@ -44,6 +45,7 @@ app.use('/api/health', healthRoutes)
 app.use('/api/playlists', playlistRoutes)
 app.use('/api/deleted', deletedRoutes)
 app.use('/api/claude-pass', claudePassRoutes)
+app.use('/api/queue', queueRoutes)
 
 app.get('/api/config', (_req, res) => {
   res.json({
@@ -66,6 +68,7 @@ app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
 })
 
 app.listen(PORT, () => {
+  startQueue()
   logger.info('beetjuice started')
   logger.info(`port              ${PORT}`)
   logger.info(`beets api         ${process.env.BEETS_API_URL ?? '(not set — check BEETS_API_URL)'}`)

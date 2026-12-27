@@ -4,7 +4,7 @@ import { useAlbum, useAlbumItems, useDeleteAlbums, useDeleteItem } from '../hook
 import FormatBadge from '../components/FormatBadge.tsx'
 import ConfirmDialog from '../components/ConfirmDialog.tsx'
 import CarryoverDialog, { carryoverOf, withAnswer, type Ask } from '../components/CarryoverDialog.tsx'
-import { addToast } from '../hooks/useToast.ts'
+import { addToast, toastQueued } from '../hooks/useToast.ts'
 import { formatBytes, formatBitrate, formatDuration, formatSamplerate } from '../utils/format.ts'
 import type { CarryAnswer, Item } from '../types/beets.ts'
 
@@ -52,7 +52,8 @@ export default function AlbumDetail() {
       const detail = result.quarantined > 0
         ? `"${album.album}" by ${album.albumartist} removed from library and quarantined.`
         : `"${album.album}" by ${album.albumartist} removed from library (no files found on disk).`
-      addToast('success', 'Album deleted', detail)
+      if (result.queued) toastQueued(`"${album.album}"`)
+      else addToast('success', 'Album deleted', detail)
       navigate('/')
     },
     onError: (err) => {
@@ -66,7 +67,8 @@ export default function AlbumDetail() {
       const detail = result.quarantined > 0
         ? `"${item.title}" removed from library and quarantined.`
         : `"${item.title}" removed from library (no file found on disk).`
-      addToast('success', 'Track deleted', detail)
+      if (result.queued) toastQueued(`"${item.title}"`)
+      else addToast('success', 'Track deleted', detail)
       setConfirmItem(null)
       setAsk(null)
     },

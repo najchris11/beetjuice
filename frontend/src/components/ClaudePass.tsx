@@ -4,7 +4,7 @@ import { useClaudePass, useDeleteClaudeCopies } from '../hooks/useBeets.ts'
 import ConfirmDialog from './ConfirmDialog.tsx'
 import CarryoverDialog, { carryoverOf, withAnswer, type Ask } from './CarryoverDialog.tsx'
 import FormatBadge from './FormatBadge.tsx'
-import { addToast } from '../hooks/useToast.ts'
+import { addToast, toastQueued } from '../hooks/useToast.ts'
 import { formatBitrate, formatDuration, formatSamplerate } from '../utils/format.ts'
 import type { CarryAnswer, ClaudeCopy, ClaudeGroup } from '../types/beets.ts'
 
@@ -100,7 +100,14 @@ export default function ClaudePass() {
 
   const submit = (target: { group: ClaudeGroup; copies: ClaudeCopy[] }, carry?: CarryAnswer) =>
     remove.mutate({ id: target.group.id, copies: target.copies.map(c => c.index), carry }, {
-      onSuccess: r => { addToast('success', 'Moved to quarantine', `${r.removed} track${r.removed === 1 ? '' : 's'} removed from the library.`); setConfirm(null); setAsk(null) },
+      onSuccess: r => {
+        const n = r.queued || r.removed
+        const what = `${n} track${n === 1 ? '' : 's'}`
+        if (r.queued) toastQueued(what)
+        else addToast('success', 'Moved to quarantine', `${what} removed from the library.`)
+        setConfirm(null)
+        setAsk(null)
+      },
       onError: err => {
         const conflict = carryoverOf(err)
         if (conflict) setAsk({ conflict, again: a => submit(target, withAnswer(carry, a)) })

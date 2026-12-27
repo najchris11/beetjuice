@@ -8,10 +8,15 @@ import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { carryList, carryoverBody, CarryoverError, checkCarry, unfinishedJournals, type Removal } from '../dist/lib/carryover.js'
-import { quarantineItems, StaleError } from '../dist/lib/quarantine.js'
+import { cancelJob, deleteOrQueue, drain, quarantineItems, retryJob, StaleError } from '../dist/lib/quarantine.js'
+import { queueFile, readJobs, visibleLibrary } from '../dist/lib/queue.js'
 import claudeRoutes, { sameTrack } from '../dist/routes/claudePass.js'
 import { getLibrary } from '../dist/services/library.js'
 import albumRoutes from '../dist/routes/albums.js'
+import duplicateRoutes from '../dist/routes/duplicates.js'
+import itemRoutes from '../dist/routes/items.js'
+import queueRoutes from '../dist/routes/queue.js'
+import statsRoutes from '../dist/routes/stats.js'
 import express from 'express'
 import type { Item } from '../src/types/beets.js'
 
@@ -862,5 +867,261 @@ describe('carry-over before quarantine', () => {
     const item = JSON.parse(fs.readFileSync(pass, 'utf8')).groups[0].copies[0].items[0]
     assert.equal(item.path, 'then/S.flac')
     assert.equal(item.mb_trackid, 'then')
+  })
+})
+
+/** Runs `during` while something else holds music-apply's lock. */
+async function locked<R>(during: () => Promise<R>): Promise<R> {
+  const lock = process.env.MUSIC_APPLY_LOCK!
+  const holder = spawn('flock', [lock, 'cat'])
+  try {
+    while (spawnSync('flock', ['-n', lock, 'true']).status === 0) await new Promise(r => setTimeout(r, 20))
+    return await during()
+  } finally {
+    holder.stdin.end()
+    await new Promise(r => holder.once('exit', r))
+  }
+}
+
+describe('delete queue', () => {
+  beforeEach(() => { nd?.isOpen && nd.close(); beets?.isOpen && beets.close() })
+
+  const ask = (id: number, extra: Partial<Removal> = {}) => deleteOrQueue(async () => ({ items: await items(id), removal: { mode: 'track', ...extra } }))
+  const states = () => readJobs().map(j => j.state)
+  const visible = async () => (await visibleLibrary()).items.map(i => i.id).sort()
+  const same = (...ids: number[]): T[] => ids.map(id => ({ id, title: 'S', album: `A${id}`, mb: 'r' }))
+
+  test('waits while music-apply runs, changes nothing meanwhile, then deletes and carries over once', async () => {
+    const [t1, t2] = same(1, 2)
+    setup([t1, t2])
+    annotate(1, { plays: 3, rating: 5 })
+    playlist('Mix', [1], { sync: true })
+    writeM3u('Mix', [t1])
+    const m3u = fs.readFileSync(m3uFile('Mix'), 'utf8')
+    await locked(async () => {
+      assert.deepEqual(await ask(1), { removed: 0, quarantined: 0, queued: 1 })
+      await drain()
+      assert.deepEqual(states(), ['waiting'])
+      assert.equal(inBeets(1) && onDisk(t1), true)
+      assert.equal(ann(2), undefined)
+      assert.equal(fs.readFileSync(m3uFile('Mix'), 'utf8'), m3u)
+      assert.equal(fs.readFileSync(path.join(quarantine(), 'deleted.jsonl'), 'utf8'), '')
+      assert.deepEqual(await visible(), [2])
+      await assert.rejects(ask(1), /already waiting/)
+    })
+    await drain()
+    await drain()
+    assert.deepEqual(readJobs(), [])
+    assert.equal(inBeets(1) || onDisk(t1), false)
+    assert.equal(ann(2)!.play_count, 3)
+    assert.equal(ann(2)!.rating, 5)
+    assert.deepEqual(rows('Mix'), ['1:mf2'])
+  })
+
+  test('keeps the order: a new delete queues behind waiting ones, and ratings follow A to B to C', async () => {
+    setup(same(1, 2, 3))
+    annotate(1, { plays: 3, rating: 5 })
+    await locked(() => ask(1, { keepers: { 1: 2 } }))
+    assert.equal((await ask(2)).queued, 1, 'the lock is free, but an older delete waits')
+    await drain()
+    assert.deepEqual(readJobs(), [])
+    assert.equal(inBeets(1) || inBeets(2), false)
+    assert.equal(ann(3)!.play_count, 3)
+    assert.equal(ann(3)!.rating, 5)
+  })
+
+  test('a track that waits is not offered as the copy that stays', async () => {
+    setup(same(1, 2, 3))
+    annotate(1, { rating: 5 })
+    await locked(async () => {
+      await ask(2)
+      const q = asks(ask(1, { keepers: { 1: 2 } }))
+      assert.deepEqual((await q).needsKeeper[0].candidates.map(c => c.id), [3])
+    })
+  })
+
+  test('questions are asked at once, and the answer is queued with the delete', async () => {
+    setup(same(1, 2, 3))
+    annotate(1, { rating: 5 })
+    await locked(async () => {
+      assert.equal((await asks(ask(1))).needsKeeper.length, 1)
+      assert.deepEqual(readJobs(), [])
+      assert.equal((await ask(1, { keepers: { 1: 3 } })).queued, 1)
+    })
+    await drain()
+    assert.equal(ann(3)!.rating, 5)
+    assert.equal(ann(2), undefined)
+  })
+
+  test('a question that comes up while waiting stops the job; answering it finishes the delete', async () => {
+    setup(same(1, 2, 3))
+    await locked(() => ask(1))
+    annotate(1, { rating: 4 }) // rated meanwhile
+    await drain()
+    assert.deepEqual(states(), ['question'])
+    assert.equal(readJobs()[0].conflict!.needsKeeper[0].item.id, 1)
+    assert.deepEqual(await visible(), [1, 2, 3])
+    await retryJob(readJobs()[0].id, { keepers: { 1: 2 } })
+    await drain()
+    assert.deepEqual(readJobs(), [])
+    assert.equal(ann(2)!.rating, 4)
+  })
+
+  test('cancel puts the track back; it waits its turn, so a finished delete answers 404', async () => {
+    setup(same(1, 2, 3))
+    await locked(async () => { await ask(1); await ask(2) })
+    const [a, b] = readJobs()
+    await cancelJob(a.id)
+    assert.deepEqual(await visible(), [1, 3])
+    const running = drain()
+    onDelete = () => { assert.equal(readJobs().length, 1, 'the job stays in the file until it is done') }
+    await assert.rejects(cancelJob(b.id).then(() => { throw new Error('cancelled') }), (e: StaleError) => e.status === 404)
+    await running
+    assert.equal(inBeets(1), true)
+    assert.equal(inBeets(2), false)
+  })
+
+  test('a changed track or a reused id is never deleted', async () => {
+    setup(same(1, 2, 3))
+    await locked(async () => { await ask(1); await ask(2) })
+    beets.exec("UPDATE items SET mb_trackid = 'other' WHERE id = 1")
+    beets.exec("UPDATE items SET path = 'moved.flac' WHERE id = 2")
+    await drain()
+    assert.deepEqual(states(), ['failed', 'failed'])
+    assert.match(readJobs()[0].error!, /changed while waiting/)
+    assert.equal(inBeets(1) && inBeets(2), true)
+  })
+
+  test('a chosen copy that changed is not used: it asks again, and the new answer sticks', async () => {
+    setup(same(1, 2, 3))
+    annotate(1, { rating: 5 })
+    await locked(() => ask(1, { keepers: { 1: 2 } }))
+    beets.exec("UPDATE items SET path = 'moved.flac' WHERE id = 2")
+    beets.exec('DELETE FROM items WHERE id = 3')
+    await drain()
+    assert.deepEqual(states(), ['question'], 'even with one candidate left')
+    assert.equal(inBeets(1), true)
+    await retryJob(readJobs()[0].id, { keepers: { 1: null } })
+    await drain()
+    assert.deepEqual(readJobs(), [])
+    assert.equal(inBeets(1), false)
+  })
+
+  test('claude pass: if the copy that was to stay is gone, the last one is not deleted', async () => {
+    setup(same(1, 2))
+    await locked(async () => ask(1, { mode: 'claude-song', pool: await items(2) }))
+    beets.exec("UPDATE items SET mb_trackid = 'reused' WHERE id = 2")
+    await drain()
+    assert.deepEqual(states(), ['failed'])
+    assert.match(readJobs()[0].error!, /delete the last one/)
+    assert.equal(inBeets(1), true)
+  })
+
+  test('after a restart: a delete that had finished is dropped, the rest runs', async () => {
+    setup(same(1, 2, 3))
+    await locked(async () => { await ask(1); await ask(2) })
+    beets.exec('DELETE FROM items WHERE id = 1') // stopped between the delete and the queue file
+    await drain()
+    assert.deepEqual(readJobs(), [])
+    assert.equal(inBeets(2), false)
+  })
+
+  test('tracks are looked up under the lock, so music-apply can\'t change them in between', async () => {
+    setup(same(1, 2))
+    let held: number | null = null
+    await deleteOrQueue(async () => {
+      held = spawnSync('flock', ['-n', process.env.MUSIC_APPLY_LOCK!, 'true']).status
+      return { items: await items(1), removal: { mode: 'track' } }
+    })
+    assert.equal(held, 1)
+    assert.equal(inBeets(1), false)
+  })
+
+  test('a failed job does not hold up the next one, and can be tried again', async () => {
+    setup(same(1, 2, 3))
+    await locked(async () => { await ask(1); await ask(2) })
+    keepIds = new Set([1])
+    await drain()
+    assert.deepEqual(states(), ['failed'])
+    assert.equal(inBeets(2), false)
+    assert.deepEqual(await visible(), [1, 3])
+    keepIds = new Set()
+    await retryJob(readJobs()[0].id, {})
+    await drain()
+    assert.equal(inBeets(1), false)
+  })
+
+  test('a damaged queue file refuses deletes and is left alone', async () => {
+    setup(same(1, 2))
+    fs.mkdirSync(quarantine(), { recursive: true })
+    fs.writeFileSync(queueFile(), '[{"id":')
+    await assert.rejects(ask(1), /queue .* is damaged/)
+    await assert.rejects(drain(), /is damaged/)
+    assert.equal(inBeets(1), true)
+    assert.equal(fs.readFileSync(queueFile(), 'utf8'), '[{"id":')
+  })
+
+  test('refusals come back at once while music-apply runs', async () => {
+    const t = { id: 1, title: 'S', album: 'A', file: 'A/S.flac' }
+    setup([t, { ...t, id: 2, album: 'B' }, { id: 3, title: 'T', album: 'C' }])
+    await locked(async () => {
+      await assert.rejects(ask(1), /same file/)
+      const dir = path.join(quarantine(), 'old')
+      fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(path.join(dir, 'carryover.json'), '{"state":"committed"}')
+      await assert.rejects(ask(3), /did not finish/)
+    })
+    assert.deepEqual(readJobs(), [])
+  })
+
+  test('routes: 202 while waiting; hidden everywhere; listed, cancelled and answered through /api/queue', async () => {
+    setup([{ id: 1, title: 'S', album: 'X', album_id: 10, mb: 'r' }, { id: 2, title: 'S', album: 'X', album_id: 20, mb: 'r', artist: 'Artist', file: 'X2/S.flac' },
+      { id: 3, title: 'T', album: 'Something else', album_id: 30, track: 1 }, { id: 4, title: 'U', album: 'Something else', album_id: 30, track: 2 }])
+    const pass = path.join(root, 'claude-pass.json')
+    const copy = (id: number, keep: boolean, file: string) => ({ keep, items: [{ id, title: 'S', length: 200, mb_trackid: 'r', path: file }] })
+    fs.writeFileSync(pass, JSON.stringify({ at: 'x', groups: [{ id: 'g', kind: 'song', confidence: 'sure', reason: '', copies: [copy(1, true, rel({ id: 1, title: 'S', album: 'X' })), copy(2, false, 'X2/S.flac')] }] }))
+    process.env.CLAUDE_PASS_PATH = pass
+    const app = express().use(express.json()).use('/albums', albumRoutes).use('/items', itemRoutes).use('/duplicates', duplicateRoutes)
+      .use('/stats', statsRoutes).use('/claude-pass', claudeRoutes).use('/queue', queueRoutes)
+    const srv = app.listen(0, '127.0.0.1')
+    await new Promise(r => srv.once('listening', r))
+    const call = async (method: string, url: string, body?: object) => {
+      const r = await fetch(`http://127.0.0.1:${(srv.address() as { port: number }).port}${url}`, { method, headers: { 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) })
+      return { status: r.status, body: await r.json() as any }
+    }
+    try {
+      assert.equal((await call('GET', '/duplicates')).body.length, 1)
+      assert.equal((await call('GET', '/claude-pass')).body.groups.length, 1)
+      await locked(async () => {
+        const r = await call('POST', '/claude-pass/g/delete', { copies: [1] })
+        assert.equal(r.status, 202)
+        assert.equal(r.body.queued, 1)
+        assert.equal((await call('DELETE', '/items/3', {})).status, 202)
+      })
+      assert.deepEqual((await call('GET', '/albums')).body.map((a: any) => [a.id, a.trackCount]), [[10, 1], [30, 1]])
+      assert.equal((await call('GET', '/albums/20')).status, 404)
+      assert.deepEqual((await call('GET', '/albums/30/items')).body.map((i: any) => i.id), [4])
+      assert.equal((await call('GET', '/duplicates')).body.length, 0)
+      assert.equal((await call('GET', '/claude-pass')).body.groups.length, 0)
+      assert.equal((await call('GET', '/stats')).body.items, 2)
+      const jobs = (await call('GET', '/queue')).body
+      assert.deepEqual(jobs.map((j: any) => [j.state, j.tracks]), [['waiting', 1], ['waiting', 1]])
+      assert.equal((await call('DELETE', `/queue/${jobs[1].id}`)).status, 200)
+      assert.equal((await call('DELETE', `/queue/${jobs[1].id}`)).status, 404)
+      annotate(2, { rating: 3 })
+      beets.exec("INSERT INTO item_attributes (entity_id, key, value) VALUES (1, 'explicit', '0'), (2, 'explicit', '1')")
+      await drain()
+      const [asked] = (await call('GET', '/queue')).body
+      assert.equal(asked.state, 'question')
+      assert.equal(asked.conflict.code, 'carryover')
+      assert.equal((await call('POST', `/queue/${asked.id}/retry`, { keepers: { 2: 1 } })).status, 200)
+      await drain()
+      assert.equal(ann(1)!.rating, 3)
+      assert.deepEqual((await call('GET', '/queue')).body, [])
+      assert.equal(inBeets(3), true)
+    } finally {
+      delete process.env.CLAUDE_PASS_PATH
+      srv.close()
+    }
   })
 })

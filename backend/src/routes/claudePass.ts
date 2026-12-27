@@ -1,7 +1,7 @@
 import { Router } from 'express'
 import fs from 'node:fs/promises'
-import { getLibrary } from '../services/library.js'
-import { deleteFailure, quarantineItems, StaleError } from '../lib/quarantine.js'
+import { deleteFailure, deleteOrQueue, StaleError } from '../lib/quarantine.js'
+import { visibleLibrary } from '../lib/queue.js'
 import { carryOptions } from '../lib/carryover.js'
 import { logger } from '../lib/logger.js'
 import type { ClaudeCopy, ClaudeGroup, ClaudePass, Item } from '../types/beets.js'
@@ -35,7 +35,7 @@ router.get('/', async (_req, res) => {
 /** Quarantine chosen copies of one group. Always leaves at least one copy. */
 router.post('/:id/delete', async (req, res) => {
   try {
-    const { removed, quarantined } = await quarantineItems(async () => {
+    const { removed, quarantined, queued } = await deleteOrQueue(async () => {
       // Read when this delete's turn comes, so copies deleted by an earlier request have dropped out
       const group = (await livePass()).groups.find(g => g.id === req.params.id)
       const wanted = new Set((req.body as { copies?: number[] }).copies)
@@ -49,7 +49,7 @@ router.post('/:id/delete', async (req, res) => {
         throw new StaleError(409, 'This pass was saved without track paths, so beetjuice can\'t be sure these are still the same tracks. '
           + 'Run scripts/claude-pass-add-ids.mjs on the saved pass, then reload.')
       }
-      const byId = new Map((await getLibrary()).items.map(i => [i.id, i]))
+      const byId = new Map((await visibleLibrary()).items.map(i => [i.id, i]))
       const live = (ids: number[]) => ids.map(id => byId.get(id)).filter(i => i !== undefined)
       return {
         items: live(chosen.flatMap(c => c.itemIds)),
@@ -60,7 +60,7 @@ router.post('/:id/delete', async (req, res) => {
         },
       }
     })
-    res.json({ ok: true, removed, quarantined })
+    res.status(queued ? 202 : 200).json({ ok: true, removed, quarantined, queued })
   } catch (err) {
     const known = deleteFailure(err)
     if (known) {
@@ -80,7 +80,7 @@ export async function livePass(): Promise<ClaudePass> {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { at: null, groups: [] }
     throw err
   }
-  const { items, byAlbum } = await getLibrary()
+  const { items, byAlbum } = await visibleLibrary()
   const byId = new Map(items.map(i => [i.id, i]))
   const albumOf = new Map<number, number>()
   for (const [albumId, tracks] of byAlbum) for (const t of tracks) albumOf.set(t.id, albumId)

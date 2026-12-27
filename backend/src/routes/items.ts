@@ -1,6 +1,6 @@
 import { Router } from 'express'
-import { getLibrary } from '../services/library.js'
-import { deleteFailure, quarantineItems, StaleError } from '../lib/quarantine.js'
+import { deleteFailure, deleteOrQueue, StaleError } from '../lib/quarantine.js'
+import { visibleLibrary } from '../lib/queue.js'
 import { carryOptions } from '../lib/carryover.js'
 import { logger } from '../lib/logger.js'
 
@@ -9,7 +9,7 @@ const router = Router()
 router.get('/', async (req, res) => {
   try {
     const q = String(req.query.q ?? '').trim().toLowerCase()
-    const { items } = await getLibrary()
+    const { items } = await visibleLibrary()
     res.json(q
       ? items.filter(i => [i.title, i.artist, i.albumartist, i.album].some(v => v?.toLowerCase().includes(q)))
       : items)
@@ -35,14 +35,14 @@ router.delete('/:id', async (req, res) => {
   const itemId = Number(req.params.id)
   try {
     let label = ''
-    const { quarantined } = await quarantineItems(async () => {
+    const { quarantined, queued } = await deleteOrQueue(async () => {
       const item = await findItem(itemId)
       if (!item) throw new StaleError(404, 'Track not found')
       label = `"${item.title}" by ${item.artist}`
       return { items: [item], removal: { mode: 'track', ...carryOptions(req.body) } }
     })
-    logger.info(`deleted item ${itemId} ${label}`)
-    res.json({ ok: true, quarantined })
+    logger.info(`${queued ? 'queued' : 'deleted'} item ${itemId} ${label}`)
+    res.status(queued ? 202 : 200).json({ ok: true, quarantined, queued })
   } catch (err) {
     const known = deleteFailure(err)
     if (known) {
@@ -55,7 +55,7 @@ router.delete('/:id', async (req, res) => {
 })
 
 async function findItem(id: number) {
-  return (await getLibrary()).items.find(i => i.id === id)
+  return (await visibleLibrary()).items.find(i => i.id === id)
 }
 
 export default router

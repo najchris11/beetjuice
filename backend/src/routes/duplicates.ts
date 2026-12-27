@@ -1,5 +1,6 @@
 import { Router } from 'express'
-import { getLibrary, type Library } from '../services/library.js'
+import { visibleLibrary } from '../lib/queue.js'
+import type { Library } from '../services/library.js'
 import { findDuplicates } from '../lib/duplicates.js'
 import { logger } from '../lib/logger.js'
 import type { DuplicateGroup } from '../types/beets.js'
@@ -9,7 +10,7 @@ let cached: { library: Library; groups: DuplicateGroup[] } | undefined
 
 router.get('/', async (_req, res) => {
   try {
-    const library = await getLibrary()
+    const library = await visibleLibrary()
     if (cached?.library !== library) cached = { library, groups: findDuplicates(library.albums) }
     res.json(cached.groups)
   } catch (err) {

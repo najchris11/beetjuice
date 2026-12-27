@@ -29,6 +29,10 @@ export function addToast(type: Toast['type'], message: string, detail?: string) 
   }, 5000)
 }
 
+/** For a delete that has to wait for music-apply. */
+export const toastQueued = (what: string) =>
+  addToast('info', 'Delete queued', `${what} goes when music-apply is done. You can cancel it at the top of the page.`)
+
 export function dismissToast(id: string) {
   currentToasts = currentToasts.filter(t => t.id !== id)
   notify()

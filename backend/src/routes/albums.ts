@@ -1,7 +1,7 @@
 import { Router } from 'express'
 import fs from 'node:fs/promises'
-import { getAlbumItems, getLibrary } from '../services/library.js'
-import { deleteFailure, quarantineItems, StaleError } from '../lib/quarantine.js'
+import { deleteFailure, deleteOrQueue, StaleError } from '../lib/quarantine.js'
+import { visibleLibrary } from '../lib/queue.js'
 import { carryOptions } from '../lib/carryover.js'
 import type { AlbumSummary } from '../types/beets.js'
 import { resolvePath } from '../lib/files.js'
@@ -12,7 +12,7 @@ const router = Router()
 
 router.get('/', async (_req, res) => {
   try {
-    const { albums, singles } = await getLibrary()
+    const { albums, singles } = await visibleLibrary()
     res.json([...albums, ...singles])
   } catch (err) {
     logger.error(`GET /api/albums: ${String(err)}`)
@@ -71,7 +71,7 @@ router.post('/delete', async (req, res) => {
   const ids = Array.isArray(body.ids) ? [...new Set(body.ids.filter(Number.isInteger) as number[])] : []
   try {
     let albums: AlbumSummary[] = []
-    const { quarantined } = await quarantineItems(async () => {
+    const { quarantined, queued } = await deleteOrQueue(async () => {
       const found = await Promise.all(ids.map(findAlbum))
       if (ids.length === 0 || found.some(a => !a)) throw new StaleError(404, 'Album not found. Reload and try again.')
       albums = found as AlbumSummary[]
@@ -83,8 +83,8 @@ router.post('/delete', async (req, res) => {
         removal: { mode: 'albums', albums: tracks, groupHasOthers: others.some(a => a), ...carryOptions(req.body) },
       }
     })
-    for (const a of albums) logger.info(`deleted album ${a.id} "${a.album}" by ${a.albumartist}`)
-    res.json({ ok: true, quarantined })
+    for (const a of albums) logger.info(`${queued ? 'queued' : 'deleted'} album ${a.id} "${a.album}" by ${a.albumartist}`)
+    res.status(queued ? 202 : 200).json({ ok: true, quarantined, queued })
   } catch (err) {
     const known = deleteFailure(err)
     if (known) {
@@ -96,8 +96,12 @@ router.post('/delete', async (req, res) => {
   }
 })
 
+async function getAlbumItems(id: number) {
+  return (await visibleLibrary()).byAlbum.get(id) ?? []
+}
+
 async function findAlbum(id: number) {
-  const { albums, singles } = await getLibrary()
+  const { albums, singles } = await visibleLibrary()
   return (id < 0 ? singles : albums).find(a => a.id === id)
 }
 

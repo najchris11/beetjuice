@@ -1,5 +1,6 @@
 import { BrowserRouter, Routes, Route } from 'react-router-dom'
 import Nav from './components/Nav.tsx'
+import QueueBar from './components/QueueBar.tsx'
 import ToastContainer from './components/ToastContainer.tsx'
 import Library from './pages/Library.tsx'
 import AlbumDetail from './pages/AlbumDetail.tsx'
@@ -14,6 +15,7 @@ export default function App() {
     <BrowserRouter>
       <div className="min-h-screen bg-[var(--bg-primary)] text-[var(--text-primary)]">
         <Nav />
+        <QueueBar />
         <main className="px-6 py-8">
           <Routes>
             <Route path="/" element={<Library />} />

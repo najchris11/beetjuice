@@ -30,6 +30,19 @@ export function resolvePath(beetsPath: string): string {
 /** One key per file, however beets wrote its path (relative or absolute, either Unicode form). */
 export const fileKey = (beetsPath: string): string => path.resolve(resolvePath(beetsPath)).normalize('NFC')
 
+export const exists = (file: string) => fs.lstat(file).then(() => true, () => false)
+
+/** Move a file, also to another disk. The caller has checked that `to` is free: rename() overwrites silently. */
+export async function moveFile(from: string, to: string): Promise<void> {
+  try {
+    await fs.rename(from, to)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EXDEV') throw err
+    await fs.copyFile(from, to, fs.constants.COPYFILE_EXCL)
+    await fs.rm(from)
+  }
+}
+
 /**
  * Replace a file's contents in one step. Works for a root-owned file in a group-writable folder:
  * the new file is beetjuice's (giving it back to the old owner needs root, so EPERM is ignored),

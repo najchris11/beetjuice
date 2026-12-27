@@ -1,12 +1,12 @@
 import { Router } from 'express'
-import { getLibrary } from '../services/library.js'
+import { visibleLibrary } from '../lib/queue.js'
 import type { Stats } from '../types/beets.js'
 
 const router = Router()
 
 router.get('/', async (_req, res) => {
   try {
-    const { albums, items } = await getLibrary()
+    const { albums, items } = await visibleLibrary()
     const formatCounts: Record<string, number> = {}
     for (const i of items) formatCounts[i.format] = (formatCounts[i.format] ?? 0) + 1
     const stats: Stats = {

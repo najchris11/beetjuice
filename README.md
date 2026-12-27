@@ -6,9 +6,9 @@ beetjuice is a web page for tidying a beets music library: browse albums, find d
 
 ## ⚠️ Before you run it
 
-- **It moves your files.** Deleting a track moves it out of the library and into a quarantine folder. Exporting a playlist can move unmatched source files into a staging folder, and replaces files of the same name there. Have a backup.
+- **It moves your files.** Deleting a track moves it out of the library and into a quarantine folder. Exporting a playlist can move unmatched source files into a staging folder. Have a backup.
 - **It can write directly to Navidrome's database.** This is off unless `NAVIDROME_DB_PATH` is set, but `.env.example` and the Unraid template both set it.
-- **It has no login.** Anyone who can reach the port can delete music, and the API accepts requests from any website open in a browser that can reach it. Keep it on a private network and never expose it to the internet.
+- **It has no login.** Anyone who can reach the port can delete music. Deletes sent by other websites are refused, but that doesn't replace a login. Keep it on a private network and never expose it to the internet.
 - **The published image still deletes files permanently.** `ghcr.io/najchris11/beetjuice:latest` is built from `main`. Until the `quarantine-deletes` branch is merged, that image has no quarantine: a delete erases the files. This README describes the branch, so [build it yourself](#docker) to get what is described here.
 
 ## What is generic, what is mine
@@ -65,7 +65,10 @@ With `NAVIDROME_DB_PATH` set, the copy that stays takes over from the deleted on
 - **What moves:** the higher rating, the heart, play counts, the last play, and its place in regular playlists. Smart playlists are left alone
 - **What is rewritten:** Navidrome's database, playlist files that Navidrome syncs or that sit in `_playlists`, and music-apply's playlist specs
 - **When it asks:** if it can't tell which copy stays (several copies, explicit against clean, conflicting IDs), or a track with ratings or playlist spots has no other copy in a duplicate album
-- **When it refuses:** if music-apply is running, or if Navidrome's database or the specs can't be written
+- **When it waits:** if music-apply is running (see below)
+- **When it refuses:** if Navidrome's database or the specs can't be written
+
+While music-apply holds its lock, deletes go into a queue and run by themselves, oldest first, once it is done. A bar at the top of every page lists them, with a way to cancel. Queued tracks disappear from the other pages right away. If a track has changed by the time its turn comes, it is not deleted; the bar says so, and also shows any question that came up meanwhile. The queue is `queue.json` in the quarantine folder and survives a restart.
 
 Each carry-over keeps a journal in `carryover.json` inside its quarantine folder. If one is left unfinished, every delete is refused and the diagnostics on the Settings page name the file. Compare Navidrome with the journal's `changes`, fix by hand if needed, then set `"state": "done"`.
 
@@ -74,7 +77,7 @@ Each carry-over keeps a journal in `carryover.json` inside its quarantine folder
 - Pick an M3U file from the music share, or upload one. Files on the share match better, because beetjuice also reads the tags of the tracks they list
 - Tracks match by MusicBrainz recording ID, then by similar title, artist and album. You review the matches before exporting
 - Export writes an `.m3u` into the library, sends it to Navidrome's API, or both. An existing `.m3u` of the same name is replaced
-- Unmatched tracks whose file is on the share are **moved, not copied**, to `<staging folder>/<playlist name>/`. Untick them to leave them alone
+- Unmatched tracks whose file is on the share are **moved, not copied**, to `<staging folder>/<playlist name>/`. If the name is taken there, the new file gets a number. Untick them to leave them alone
 - Navidrome's address, login and folders are set on the Settings page. They are saved unencrypted in your browser, password included
 
 ## Setup
@@ -201,6 +204,9 @@ The backend is Express and TypeScript (`backend/`). The frontend is React, Vite 
 | `GET` | `/api/duplicates` | Duplicate album groups |
 | `GET` | `/api/claude-pass` | Saved duplicate review, minus settled groups |
 | `POST` | `/api/claude-pass/:id/delete` | Quarantine chosen copies (`copies`) of one group |
+| `GET` | `/api/queue` | Deletes that wait, need an answer or failed |
+| `DELETE` | `/api/queue/:id` | Cancel or dismiss a queued delete |
+| `POST` | `/api/queue/:id/retry` | Try it again, with answers if it asked |
 | `GET` | `/api/deleted` | Deleted tracks, newest first, up to 500. Search with `?q=` |
 | `GET` | `/api/stats` | Counts, size, duration and formats |
 | `POST` | `/api/playlists/import` | Match an M3U against the library |
@@ -210,7 +216,7 @@ The backend is Express and TypeScript (`backend/`). The frontend is React, Vite 
 | `GET` | `/api/health` | The diagnostics on the Settings page |
 | `GET` | `/api/config` | The beets address and music paths in use |
 
-A delete answers `409` with `code: "carryover"` when it needs you to choose which copy stays.
+A delete answers `202` with `queued` when it has to wait, and `409` with `code: "carryover"` when it needs you to choose which copy stays.
 
 </details>
 

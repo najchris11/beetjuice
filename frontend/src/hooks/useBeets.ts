@@ -1,5 +1,6 @@
+import { useEffect, useRef } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import type { Album, AlbumSummary, CarryAnswer, ClaudePass, DeletedList, Item, DuplicateGroup, Stats } from '../types/beets.ts'
+import type { Album, AlbumSummary, CarryAnswer, ClaudePass, DeletedList, DeleteResult, Item, DuplicateGroup, QueuedDelete, Stats } from '../types/beets.ts'
 import type { MatchResult, ExportRequest, ExportResult } from '../types/playlists.ts'
 
 /** Keeps the status and JSON body, so a 409 carry-over question can be answered. */
@@ -75,17 +76,47 @@ export function useClaudePass() {
   })
 }
 
+/** Deletes that wait or need the user. The pages are refreshed whenever one is done, cancelled or stops. */
+export function useQueue() {
+  const qc = useQueryClient()
+  const query = useQuery<QueuedDelete[]>({
+    queryKey: ['queue'],
+    queryFn: () => apiFetch('/api/queue'),
+    refetchInterval: q => (q.state.data?.length ? 4000 : 30_000),
+  })
+  const stamp = query.data?.map(j => `${j.id}:${j.state}`).join(',')
+  const last = useRef(stamp)
+  useEffect(() => {
+    if (last.current !== undefined && last.current !== stamp) {
+      for (const key of ['claude-pass', 'albums', 'duplicates', 'stats', 'deleted']) qc.invalidateQueries({ queryKey: [key] })
+    }
+    last.current = stamp
+  }, [stamp, qc])
+  return query
+}
+
+/** Cancel or dismiss a queued delete, or (with `retry`) try it again with these answers. */
+export function useQueueAction() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, retry }: { id: string; retry?: Partial<CarryAnswer> }) => retry
+      ? apiFetch(`/api/queue/${id}/retry`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(retry) })
+      : apiFetch(`/api/queue/${id}`, { method: 'DELETE' }),
+    onSettled: () => qc.invalidateQueries({ queryKey: ['queue'] }),
+  })
+}
+
 export function useDeleteClaudeCopies() {
   const qc = useQueryClient()
   return useMutation({
     mutationFn: ({ id, copies, carry }: { id: string; copies: number[]; carry?: CarryAnswer }) =>
-      apiFetch<{ ok: boolean; removed: number; quarantined: number }>(`/api/claude-pass/${encodeURIComponent(id)}/delete`, {
+      apiFetch<DeleteResult & { removed: number }>(`/api/claude-pass/${encodeURIComponent(id)}/delete`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ copies, ...carry }),
       }),
     onSettled: () => {
-      for (const key of ['claude-pass', 'albums', 'duplicates', 'stats', 'deleted']) qc.invalidateQueries({ queryKey: [key] })
+      for (const key of ['claude-pass', 'albums', 'duplicates', 'stats', 'deleted', 'queue']) qc.invalidateQueries({ queryKey: [key] })
     },
   })
 }
@@ -98,7 +129,7 @@ export function useDeleteAlbums() {
   const qc = useQueryClient()
   return useMutation({
     mutationFn: ({ ids, group, carry }: { ids: number[]; group?: number[]; carry?: CarryAnswer }) =>
-      apiFetch<{ ok: boolean; quarantined: number }>('/api/albums/delete', {
+      apiFetch<DeleteResult>('/api/albums/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ids, group, ...carry }),
@@ -132,6 +163,7 @@ export function useDeleteAlbums() {
       qc.invalidateQueries({ queryKey: ['duplicates'] })
       qc.invalidateQueries({ queryKey: ['stats'] })
       qc.invalidateQueries({ queryKey: ['deleted'] })
+      qc.invalidateQueries({ queryKey: ['queue'] })
     },
   })
 }
@@ -186,7 +218,7 @@ export function useTestNavidrome() {
 export function useDeleteItem() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: ({ id, carry }: { id: number; carry?: CarryAnswer }) => apiFetch<{ ok: boolean; quarantined: number }>(`/api/items/${id}`, {
+    mutationFn: ({ id, carry }: { id: number; carry?: CarryAnswer }) => apiFetch<DeleteResult>(`/api/items/${id}`, {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(carry ?? {}),
@@ -216,6 +248,7 @@ export function useDeleteItem() {
       qc.invalidateQueries({ queryKey: ['albums'] })
       qc.invalidateQueries({ queryKey: ['stats'] })
       qc.invalidateQueries({ queryKey: ['deleted'] })
+      qc.invalidateQueries({ queryKey: ['queue'] })
     },
   })
 }
