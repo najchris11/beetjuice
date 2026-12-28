@@ -9,7 +9,6 @@ beetjuice is a web page for tidying a beets music library: browse albums, find d
 - **It moves your files.** Deleting a track moves it out of the library and into a quarantine folder. Exporting a playlist can move unmatched source files into a staging folder. Have a backup.
 - **It can write directly to Navidrome's database.** This is off unless `NAVIDROME_DB_PATH` is set, but `.env.example` and the Unraid template both set it.
 - **It has no login.** Anyone who can reach the port can delete music. Deletes sent by other websites are refused, but that doesn't replace a login. Keep it on a private network and never expose it to the internet.
-- **The published image still deletes files permanently.** `ghcr.io/najchris11/beetjuice:latest` is built from `main`. Until the `quarantine-deletes` branch is merged, that image has no quarantine: a delete erases the files. This README describes the branch, so [build it yourself](#docker) to get what is described here.
 
 ## What is generic, what is mine
 
@@ -96,10 +95,10 @@ The plugin has no login either, so keep it private too.
 
 ### Docker
 
-Build the image from this branch:
+Build the image:
 
 ```bash
-git clone -b quarantine-deletes https://github.com/najchris11/beetjuice.git
+git clone https://github.com/najchris11/beetjuice.git
 cd beetjuice
 docker build -t beetjuice .
 docker run -d --name beetjuice \
@@ -119,7 +118,7 @@ Then open Settings and choose **Run Diagnostics**. With carry-over off, "Ratings
 
 ### Unraid
 
-[`unraid-template.xml`](unraid-template.xml) is the template for my server. It points at the published image (see the warning above) and turns carry-over on. If you don't have music-apply, clear `NAVIDROME_DB_PATH` and remove the Navidrome, playlist specs and lock mounts.
+[`unraid-template.xml`](unraid-template.xml) is the template for my server. It points at the published image and turns carry-over on. If you don't have music-apply, clear `NAVIDROME_DB_PATH` and remove the Navidrome, playlist specs and lock mounts.
 
 ### Carry-over mounts
 
